@@ -24,6 +24,7 @@ from PIL.Image import Image
 from s3path import S3Path
 
 from . import __version__, log
+from .asdf_partial_read import read_row_bands
 from .exceptions import DataWarning, InputWarning, InvalidInputError, InvalidQueryError, ModuleWarning
 from .image_cutout import ImageCutout
 
@@ -838,6 +839,65 @@ class ASDFCutout(ImageCutout):
         self._fill_value_cache[dtype] = fill_value
         return fill_value
 
+    def _stage_cutout_rows(self, array, placements: List[Tuple[Tuple[float, float], WCS]]):
+        """
+        Return a stand-in for ``array`` that holds only the rows the cutouts need.
+
+        A Roman science array is stored as one lz4-compressed block, so reading it the
+        ordinary way decompresses the whole detector to make a small cutout. Instead,
+        probe each cutout's geometry against an uninitialized array of the same shape
+        and dtype, which costs nothing because untouched pages are never given memory,
+        and then decompress only the rows the cutouts read. Each compressed chunk is
+        decompressed once, however many cutouts need it. `~astropy.nddata.Cutout2D`
+        reads nothing outside those rows, so the cutouts are identical to cutouts of
+        the fully loaded array.
+
+        Returns ``array`` unchanged whenever the partial read does not apply, e.g. for
+        an uncompressed block, an array already in memory, or a plain `~numpy.ndarray`.
+
+        Parameters
+        ----------
+        array : `~numpy.ndarray` | `~asdf.tags.core.ndarray.NDArrayType`
+            The input data array.
+        placements : list
+            The ``(position, wcs)`` of each cutout to be made from ``array``, where
+            ``position`` is the (x, y) pixel position of the cutout center.
+
+        Returns
+        -------
+        source : `~numpy.ndarray` | `~asdf.tags.core.ndarray.NDArrayType`
+            Either ``array`` itself, or an array of the same shape whose cutout rows
+            have been filled in from the file.
+        """
+        if not isinstance(array, NDArrayType) or not placements:
+            return array
+        try:
+            shape = tuple(int(dim) for dim in array.shape)
+            dtype = np.dtype(array.dtype)
+        except Exception:  # noqa: BLE001 - an unusual array just takes the slow path
+            return array
+        if len(shape) != 2:
+            return array
+
+        staging = np.empty(shape, dtype=dtype)
+        fill_value = self._get_fill_value(dtype)
+        size = (self._cutout_size[1], self._cutout_size[0])
+        bands = []
+        for position, wcs in placements:
+            try:
+                probe = Cutout2D(
+                    staging, position=position, wcs=wcs, size=size, mode="partial", fill_value=fill_value, copy=False
+                )
+            except NoOverlapError:
+                continue  # reported when the cutout itself is made
+            rows = probe.slices_original[0]
+            bands.append((rows.start, rows.stop))
+
+        if not bands or read_row_bands(array, bands, staging) is None:
+            return array
+        log.debug("Read %d row band(s) of a %s array instead of the full array", len(bands), shape)
+        return staging
+
     def _make_cutout(self, array: np.ndarray, position: tuple, wcs: WCS) -> Cutout2D:
         """
         Helper to generate a Cutout2D and return plain ndarray data.
@@ -1101,12 +1161,19 @@ class ASDFCutout(ImageCutout):
                         if value.shape[-2:] == data_shape[-2:]:
                             new_mission_tree[key] = value
 
+                # Find where each requested coordinate falls on the image
+                wcs = self._convert_gwcs_to_fits_wcs(gwcs)
+                pixel_positions = [
+                    get_center_pixel(gwcs, coord.ra.value, coord.dec.value) for coord in self._coordinates
+                ]
+
+                # Read only the rows of the science array that the cutouts need
+                placements = [(position, wcs) for position in pixel_positions if not any(np.isnan(position))]
+                new_mission_tree["data"] = self._stage_cutout_rows(new_mission_tree["data"], placements)
+
                 # For each requested coordinate, attempt to make a cutout if it overlaps
                 file_cutouts = {}  # dictionary to hold cutouts for this file, keyed by coordinate
-                wcs = self._convert_gwcs_to_fits_wcs(gwcs)
-                for coord in self._coordinates:
-                    pixel_coords = get_center_pixel(gwcs, coord.ra.value, coord.dec.value)
-
+                for coord, pixel_coords in zip(self._coordinates, pixel_positions):
                     if any(np.isnan(pixel_coords)):
                         warnings.warn(
                             f"Coordinate {coord} is outside the footprint of file {input_file}. "
