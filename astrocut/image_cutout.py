@@ -26,6 +26,7 @@ from s3path import S3Path
 from . import __version__, log
 from .cutout import Cutout
 from .exceptions import DataWarning, InputWarning, InvalidInputError
+from .utils.utils import _input_filename, _input_stem
 
 
 class ImageCutout(Cutout, ABC):
@@ -397,9 +398,9 @@ class ImageCutout(Cutout, ABC):
         # Add input file information to the metadata, using a single key
         # if there is only one input file and a list if there are multiple
         if len(input_files) == 1:
-            meta["input_file"] = Path(input_files[0]).name
+            meta["input_file"] = _input_filename(input_files[0])
         else:
-            meta["input_files"] = ", ".join([Path(file).name for file in input_files])
+            meta["input_files"] = ", ".join([_input_filename(file) for file in input_files])
 
         meta["cutout_size_x_pix"] = cutout.shape[1]
         meta["cutout_size_y_pix"] = cutout.shape[0]
@@ -736,7 +737,7 @@ class ImageCutout(Cutout, ABC):
             for i, file in enumerate(self.cutouts_by_file):
                 # Write individual cutouts to disk
                 filename = "{}_{:.7f}_{:.7f}_{}-x-{}_astrocut_{}{}".format(
-                    Path(file).stem,
+                    _input_stem(file),
                     self._coordinates.ra.value,
                     self._coordinates.dec.value,
                     str(self._cutout_size[0]).replace(" ", ""),

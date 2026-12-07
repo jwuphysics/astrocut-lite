@@ -31,6 +31,7 @@ from . import __version__, log
 from .asdf_partial_read import read_row_bands
 from .exceptions import DataWarning, InputWarning, InvalidInputError, InvalidQueryError, ModuleWarning
 from .image_cutout import ImageCutout
+from .utils.utils import _input_name, _input_stem
 
 # The most cloud-hosted input files a lite cutout reads at once.
 _MAX_CONCURRENT_CLOUD_FILES = 8
@@ -1468,7 +1469,7 @@ class ASDFCutout(ImageCutout):
         Stores each cutout and its ASDF tree, and issues each warning, in the order in
         which `_read_cutouts` produced them.
         """
-        input_file = str(file)
+        input_file = _input_name(file)
         for event in outcome:
             if event[0] == "warning":
                 warnings.warn(event[1], DataWarning)
@@ -1496,7 +1497,7 @@ class ASDFCutout(ImageCutout):
             ``("cutout", coordinate key, Cutout2D, ASDF tree)`` for each cutout.
         """
         outcome = []
-        input_file = str(file)
+        input_file = _input_name(file)
         cloud_file = None
         # If file comes from AWS cloud bucket, open it with fsspec and pass the file handle to ASDF.
         if _is_cloud_file(file):
@@ -1629,7 +1630,7 @@ class ASDFCutout(ImageCutout):
         ra, dec = coord.split()
 
         return "{}_{:.7f}_{:.7f}_{}-x-{}{}_astrocut{}".format(
-            Path(file).stem,
+            _input_stem(file),
             float(ra),
             float(dec),
             str(self._cutout_size[0]).replace(" ", ""),
@@ -1860,7 +1861,7 @@ class ASDFCutout(ImageCutout):
         else:  # Write each cutout to a separate image file
             for file, coord, img in image_cutouts:
                 filename = "{}_{:.7f}_{:.7f}_{}-x-{}_astrocut{}".format(
-                    Path(file).stem,
+                    _input_stem(file),
                     coord.ra.deg,
                     coord.dec.deg,
                     str(self._cutout_size[0]).replace(" ", ""),

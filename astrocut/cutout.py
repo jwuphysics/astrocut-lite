@@ -16,7 +16,7 @@ from s3path import S3Path
 from astrocut.exceptions import InputWarning, InvalidInputError, InvalidQueryError
 
 from . import log
-from .utils.utils import _handle_verbose
+from .utils.utils import _handle_verbose, _is_file_handle
 
 
 class BaseCutout(ABC):
@@ -67,8 +67,9 @@ class Cutout(BaseCutout, ABC):
     ):
         super().__init__(verbose=verbose)
 
-        # Ensure that input files are in a list
-        if isinstance(input_files, str) or isinstance(input_files, Path):
+        # Ensure that input files are in a list. An open file handle is one input, not an
+        # iterable of inputs: iterating it would read the file line by line.
+        if isinstance(input_files, (str, Path)) or _is_file_handle(input_files):
             input_files = [input_files]
         self._input_files = input_files
 

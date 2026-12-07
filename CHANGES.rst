@@ -21,6 +21,9 @@ Unreleased
   instead of about 113 MB.
 - A lite ``ASDFCutout`` of two or more S3 files reads up to eight of the files at the same time. The cutouts
   and warnings come out in the same order as before.
+- An open file handle passed as ``input_files`` is treated as one input file. Before, it was read line by
+  line, and each line was treated as an input. ``ASDFCutout`` names the cutouts of a file handle after the
+  path it was opened from.
 - Bugfix so moving-target cutouts no longer keep full-size extra copies of each footprint while building the TPF and centering on the path. [#216]
 - Bugfix so cube cutouts release memory when dropped by breaking the ``CubeCutoutInstance`` parent reference cycle. [#214]
 

@@ -1362,3 +1362,16 @@ def test_asdf_cutout_concurrent_read_error_propagates(images, center_coord, cuto
     monkeypatch.setattr(ASDFCutout, "_concurrent_reads", lambda self, files: 3)
     with pytest.raises(OSError, match="cannot read"):
         ASDFCutout(images, center_coord, cutout_size)
+
+
+def test_open_file_handle_is_one_input(images, center_coord, cutout_size, tmp_path):
+    """An open file handle is one input, named after its path; it is not read line by line as a list of inputs."""
+    local = ASDFCutout(images[0], center_coord, cutout_size).cutouts["cutout"][0]
+    with open(images[0], "rb") as handle:
+        cutout = ASDFCutout(handle, center_coord, cutout_size)
+        assert list(cutout.cutouts_by_file) == [str(images[0])]
+        np.testing.assert_array_equal(cutout.cutouts["cutout"][0].data, local.data)
+        (path,) = cutout.write_as_fits(tmp_path)
+    assert Path(path).name.startswith("test_roman_0_")
+    with fits.open(path) as hdul:
+        assert hdul["CUTOUT"].header["ORIG_FLE"] == str(images[0])

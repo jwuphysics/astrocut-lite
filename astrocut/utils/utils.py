@@ -6,6 +6,7 @@ import logging
 import re
 import warnings
 from datetime import date
+from pathlib import Path
 
 import numpy as np
 from astropy import units as u
@@ -259,3 +260,34 @@ def _handle_verbose(verbose: bool):
     """Set the log level according to the verbose parameter"""
     level = logging.DEBUG if verbose else logging.INFO
     log.setLevel(level)
+
+
+def _is_file_handle(file) -> bool:
+    """True if ``file`` is an open file-like object rather than a path or URL."""
+    return hasattr(file, "read") and hasattr(file, "seek")
+
+
+def _input_name(file) -> str:
+    """
+    Return the name of an input file, for keys, headers and messages.
+
+    A path or URL is returned as a string. An open file handle is named by the path or
+    URL it was opened from (fsspec handles carry ``path``, ordinary files ``name``).
+    """
+    if _is_file_handle(file):
+        for attr in ("path", "name", "url"):
+            value = getattr(file, attr, None)
+            if isinstance(value, str) and value:
+                return value
+        return repr(file)
+    return str(file)
+
+
+def _input_filename(file) -> str:
+    """Return the file name of an input, without its directories, for naming its cutouts."""
+    return Path(_input_name(file)).name
+
+
+def _input_stem(file) -> str:
+    """Return the file name of an input without its directories or suffix (see `_input_filename`)."""
+    return Path(_input_filename(file)).stem
