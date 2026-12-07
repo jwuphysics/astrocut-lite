@@ -6,7 +6,8 @@ import logging
 import re
 import warnings
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 import numpy as np
 from astropy import units as u
@@ -262,6 +263,11 @@ def _handle_verbose(verbose: bool):
     log.setLevel(level)
 
 
+def _is_http_url(file) -> bool:
+    """True if ``file`` is an ``http://`` or ``https://`` URL string."""
+    return isinstance(file, str) and file.lower().startswith(("http://", "https://"))
+
+
 def _is_file_handle(file) -> bool:
     """True if ``file`` is an open file-like object rather than a path or URL."""
     return hasattr(file, "read") and hasattr(file, "seek")
@@ -283,11 +289,55 @@ def _input_name(file) -> str:
     return str(file)
 
 
+# Query parameters that carry credentials, as in presigned S3 links or a token in a URL.
+_SECRET_QUERY_KEY = re.compile(r"(token|key|secret|signature|sig|password|credential|auth|x-amz-)", re.IGNORECASE)
+
+
+def _redact_url(url: str) -> str:
+    """Return ``url`` with the values of credential-like query parameters replaced by REDACTED."""
+    if "://" not in url:
+        return url
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    query = "&".join(
+        f"{k}=REDACTED" if _SECRET_QUERY_KEY.search(k) else f"{k}={v}"
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+    )
+    return urlunsplit(parts._replace(query=query))
+
+
+_URL_IN_TEXT = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>)]+")
+
+
+def _redact_text(text: str) -> str:
+    """Return ``text`` with credential-like query parameters removed from every URL in it."""
+    return _URL_IN_TEXT.sub(lambda match: _redact_url(match.group(0)), text)
+
+
 def _input_filename(file) -> str:
-    """Return the file name of an input, without its directories, for naming its cutouts."""
-    return Path(_input_name(file)).name
+    """
+    Return the file name of an input, without its directories, for naming its cutouts.
+
+    For a URL, the name comes from the file it points at. Download services often name
+    the file in the query string (``.../retrieve?product_name=x_cal.asdf``), so a query
+    value that looks like a file name is preferred over the last part of the path.
+    Values of credential-like query parameters are never used.
+    """
+    name = _input_name(file)
+    if "://" not in name:
+        return Path(name).name
+
+    parts = urlsplit(name)
+    candidates = [
+        PurePosixPath(unquote(value)).name for key, value in parse_qsl(parts.query) if not _SECRET_QUERY_KEY.search(key)
+    ]
+    candidates = [c for c in candidates if PurePosixPath(c).suffix]
+    if candidates:
+        return candidates[-1]
+    return PurePosixPath(unquote(parts.path)).name or parts.netloc or "cutout"
 
 
 def _input_stem(file) -> str:
     """Return the file name of an input without its directories or suffix (see `_input_filename`)."""
-    return Path(_input_filename(file)).stem
+    return PurePosixPath(_input_filename(file)).stem

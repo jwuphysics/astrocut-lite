@@ -24,6 +24,12 @@ Unreleased
 - An open file handle passed as ``input_files`` is treated as one input file. Before, it was read line by
   line, and each line was treated as an input. ``ASDFCutout`` names the cutouts of a file handle after the
   path it was opened from.
+- ``ASDFCutout`` and ``asdf_cut`` accept ``http://`` and ``https://`` URLs of servers that support ranged
+  requests, and read them the same way as S3 files. A new ``storage_options`` argument passes options, e.g. an
+  authorization header, to the fsspec filesystem. These options are never written into the cutouts. The values of
+  credential-like query parameters are removed from the URL recorded in ``ORIG_FLE`` and ``orig_file``. Requests
+  answered with HTTP 429 or 502 to 504 are retried. If a ranged read of a remote file still fails, the file is
+  skipped with a warning, instead of downloading the whole compressed array.
 - Bugfix so moving-target cutouts no longer keep full-size extra copies of each footprint while building the TPF and centering on the path. [#216]
 - Bugfix so cube cutouts release memory when dropped by breaking the ``CubeCutoutInstance`` parent reference cycle. [#214]
 

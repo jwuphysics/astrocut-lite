@@ -295,6 +295,22 @@ set the ``lite`` parameter to False. This produces larger cutouts, but preserves
     └─individual_image_cal_logs (list) ...
   Some nodes not shown.
 
+Remote Files
+^^^^^^^^^^^^
+`~astrocut.ASDFCutout` reads input files from S3 (``s3://`` URIs or ``S3Path`` objects) and from ``http://`` or
+``https://`` URLs of servers that support ranged requests, such as the MAST download service. For lite cutouts of
+lz4-compressed files, astrocut fetches only the parts of each file that the cutouts need, and it reads up to eight
+remote files at the same time. Use ``storage_options`` to pass options to the fsspec filesystem, e.g. an
+authorization header with a MAST token. astrocut never writes these options into the cutouts.
+
+.. code-block:: python
+
+  >>> url = "https://<server>/<path>/<file>_cal.asdf"
+  >>> asdf_cutout = ASDFCutout(input_files=[url],
+  ...                          coordinates=coords,
+  ...                          cutout_size=cutout_size,
+  ...                          storage_options={"headers": {"Authorization": "token <MAST token>"}}) #doctest: +SKIP
+
 Image Outputs
 -------------
 

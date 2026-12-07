@@ -1,4 +1,6 @@
+import asyncio
 import contextvars
+import random
 import sys
 import threading
 import warnings
@@ -28,10 +30,10 @@ from PIL.Image import Image
 from s3path import S3Path
 
 from . import __version__, log
-from .asdf_partial_read import read_row_bands
+from .asdf_partial_read import RemoteReadError, _with_retries, read_row_bands
 from .exceptions import DataWarning, InputWarning, InvalidInputError, InvalidQueryError, ModuleWarning
 from .image_cutout import ImageCutout
-from .utils.utils import _input_name, _input_stem
+from .utils.utils import _input_name, _input_stem, _is_http_url, _redact_url
 
 # The most cloud-hosted input files a lite cutout reads at once.
 _MAX_CONCURRENT_CLOUD_FILES = 8
@@ -42,8 +44,76 @@ LINEAR_WCS_TOLERANCE_PIXELS = 0.05
 
 
 def _is_cloud_file(file) -> bool:
-    """True if ``file`` names an object in an S3 bucket rather than a local file."""
-    return (isinstance(file, str) and file.startswith("s3://")) or isinstance(file, S3Path)
+    """True if ``file`` names a remote object (S3 URI, S3Path, or HTTP(S) URL) rather than a local file."""
+    return (isinstance(file, str) and file.startswith("s3://")) or isinstance(file, S3Path) or _is_http_url(file)
+
+
+# HTTP statuses that mean "try again shortly" (rate limiting, a busy or restarting
+# server), how often to retry them, and the longest single wait.
+_HTTP_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+_HTTP_RETRIES = 5
+_HTTP_MAX_RETRY_WAIT = 30.0
+
+
+async def _http_retry_middleware(request, handler):
+    """
+    aiohttp client middleware: retry a request that the server asks to be retried.
+
+    Archives rate-limit bursts of requests, and a cutout of many files makes many small
+    ranged reads in a few seconds. Waits follow the server's ``Retry-After`` header if it
+    gives seconds, and otherwise grow from half a second, doubling each time, with jitter.
+    """
+    for attempt in range(_HTTP_RETRIES + 1):
+        response = await handler(request)
+        if response.status not in _HTTP_RETRY_STATUSES or attempt == _HTTP_RETRIES:
+            return response
+        retry_after = response.headers.get("Retry-After", "")
+        wait = float(retry_after) if retry_after.isdigit() else 0.5 * 2**attempt
+        wait = min(wait, _HTTP_MAX_RETRY_WAIT)
+        response.release()
+        log.debug("HTTP %s from %s; retrying in %.1f s", response.status, request.url.host, wait)
+        await asyncio.sleep(wait * random.uniform(1.0, 1.25))
+    return response  # not reached
+
+
+def _http_get_client(**kwargs):
+    """fsspec ``get_client`` hook: an aiohttp session that retries rate-limited requests."""
+    from fsspec.implementations.http import get_client
+
+    try:
+        return get_client(middlewares=(_http_retry_middleware,), **kwargs)
+    except TypeError:  # aiohttp before 3.12 has no client middlewares
+        return get_client(**kwargs)
+
+
+def _http_size(filesystem, url: str) -> Optional[int]:
+    """
+    Return the size of the file at ``url`` from a one-byte ranged GET, or None.
+
+    fsspec learns the size of an HTTP file from a HEAD request. If the server refuses
+    HEAD, fsspec falls back to a plain GET of the whole file, closed after the headers
+    arrive. A one-byte ranged GET costs a single round trip on any server that supports
+    ranged reads, which a cutout needs anyway, and never starts sending the file.
+    """
+    from fsspec.asyn import sync
+
+    async def probe():
+        session = await filesystem.set_session()
+        kwargs = dict(filesystem.kwargs)
+        headers = dict(kwargs.pop("headers", None) or {})
+        headers["Range"] = "bytes=0-0"
+        headers["Accept-Encoding"] = "identity"
+        async with session.get(filesystem.encode_url(url), headers=headers, **kwargs) as response:
+            if response.status != 206:
+                return None
+            content_range = response.headers.get("Content-Range", "")
+            total = content_range.rpartition("/")[2]
+            return int(total) if total.isdigit() else None
+
+    try:
+        return sync(filesystem.loop, probe)
+    except Exception:  # noqa: BLE001 - fall back to fsspec's own size lookup
+        return None
 
 
 _VALIDATION_PATCH_LOCK = threading.Lock()
@@ -125,7 +195,9 @@ def _cloud_cache_type() -> str:
         name = _CLOUD_CACHE_NAME
 
         def __init__(self, blocksize, fetcher, size, **kwargs):
-            super().__init__(blocksize, fetcher, size, **kwargs)
+            # A failed read (a dropped connection, an expired signed redirect) is retried
+            # from the original URL rather than failing the whole file.
+            super().__init__(blocksize, _with_retries(fetcher), size, **kwargs)
             self._first_block = None
             self._first_block_size = min(blocksize or _CLOUD_FIRST_BLOCK_BYTES, _CLOUD_FIRST_BLOCK_BYTES, size)
             self._tail = None
@@ -211,6 +283,11 @@ class ASDFCutout(ImageCutout):
         These cutouts have ``empty=True`` in their ASDF metadata and ``EMPTY=True`` in the
         cutout extension header when written as FITS. The requested footprint must still
         overlap the image.
+    storage_options : dict
+        Optional, default None. Extra options for the fsspec filesystem that remote input
+        files are opened with. For HTTP(S) URLs these go to `fsspec.implementations.http.HTTPFileSystem`,
+        e.g. ``{"headers": {"Authorization": "token <MAST token>"}}``. For S3 they are added
+        to the credentials above. They are never written into the cutouts.
 
     Attributes
     ----------
@@ -259,6 +336,7 @@ class ASDFCutout(ImageCutout):
         verbose: bool = False,
         *,
         allow_empty: bool = False,
+        storage_options: Optional[dict] = None,
     ):
         super().__init__(input_files, coordinates, cutout_size, fill_value, verbose=verbose)
 
@@ -270,6 +348,7 @@ class ASDFCutout(ImageCutout):
         self._key = key
         self._secret = secret
         self._token = token
+        self._storage_options = dict(storage_options or {})
         self._mission_kwd = "roman"
 
         # Store cutouts as a table
@@ -572,7 +651,7 @@ class ASDFCutout(ImageCutout):
             primary_hdu = fits.PrimaryHDU(header=primary_header)
 
             image_hdu = fits.ImageHDU(data=cutout.data, header=cutout.wcs.to_header(relax=True))
-            image_hdu.header["ORIG_FLE"] = file
+            image_hdu.header["ORIG_FLE"] = _redact_url(file)
             image_hdu.header["EXTNAME"] = "CUTOUT"
             if tree[self._mission_kwd]["meta"].get("empty", False):
                 image_hdu.header["EMPTY"] = (True, "Indicates no data in cutout image.")
@@ -942,7 +1021,7 @@ class ASDFCutout(ImageCutout):
         Parameters
         ----------
         input_file : str | S3Path
-            The input file S3 URI.
+            The input file S3 URI or HTTP(S) URL.
 
         Returns
         -------
@@ -951,6 +1030,9 @@ class ASDFCutout(ImageCutout):
         """
         # Import fsspec here to avoid adding it as a dependency for users who don't need cloud support
         import fsspec
+
+        if _is_http_url(input_file):
+            return self._get_http_file(input_file)
 
         fsspec_kwargs = {}
         if self._key is None and self._secret is None and self._token is None:
@@ -962,6 +1044,7 @@ class ASDFCutout(ImageCutout):
                 fsspec_kwargs["secret"] = self._secret
             if self._token is not None:
                 fsspec_kwargs["token"] = self._token
+        fsspec_kwargs.update(self._storage_options)
 
         # Shrink fsspec's read-ahead from 5 MB to 1 MB. Reading a cutout means many small
         # reads: the ASDF tree and block index, then the chunk headers of a compressed
@@ -977,6 +1060,30 @@ class ASDFCutout(ImageCutout):
             )
         except TypeError:  # a backend that does not accept these options
             return fsspec.open(input_file, mode="rb", **fsspec_kwargs)
+
+    def _get_http_file(self, url: str):
+        """
+        Open a file served over HTTP(S) with fsspec's HTTP filesystem.
+
+        The server must support ranged GET requests for a cutout to read only part of the
+        file. Options such as authorization headers come from ``storage_options``. Requests
+        that the server rate-limits (HTTP 429) or briefly refuses (502 to 504) are retried.
+        The file is opened through the filesystem rather than with `fsspec.open`, which
+        would treat the ``?`` of a query string as a glob character and pass open options
+        to the filesystem instead.
+        """
+        import fsspec
+
+        protocol = url.split("://", 1)[0].lower()
+        options = {"get_client": _http_get_client, **self._storage_options}
+        filesystem = fsspec.filesystem(protocol, **options)
+        return filesystem.open(
+            url,
+            mode="rb",
+            block_size=1 << 20,
+            cache_type=_cloud_cache_type(),
+            size=_http_size(filesystem, url),
+        )
 
     def _convert_gwcs_to_fits_wcs(self, gwcsobj: gwcs.wcs.WCS) -> WCS:
         """
@@ -1497,7 +1604,7 @@ class ASDFCutout(ImageCutout):
             ``("cutout", coordinate key, Cutout2D, ASDF tree)`` for each cutout.
         """
         outcome = []
-        input_file = _input_name(file)
+        input_file = _redact_url(_input_name(file))  # the name used in messages and written records
         cloud_file = None
         # If file comes from AWS cloud bucket, open it with fsspec and pass the file handle to ASDF.
         if _is_cloud_file(file):
@@ -1547,7 +1654,12 @@ class ASDFCutout(ImageCutout):
 
                 # Read only the rows of the science array that the cutouts need
                 placements = [(position, wcs) for position, wcs in zip(pixel_positions, wcs_list) if wcs is not None]
-                new_mission_tree["data"] = self._stage_cutout_rows(new_mission_tree["data"], placements)
+                try:
+                    new_mission_tree["data"] = self._stage_cutout_rows(new_mission_tree["data"], placements)
+                except RemoteReadError as exc:
+                    # Rather than download the whole compressed array after a network error
+                    outcome.append(("warning", f"Could not read the cutout rows of {input_file} ({exc}), skipping..."))
+                    return outcome
 
                 # For each requested coordinate, attempt to make a cutout if it overlaps
                 for coord, pixel_coords, wcs in zip(self._coordinates, pixel_positions, wcs_list):
@@ -1957,6 +2069,7 @@ def asdf_cut(
     verbose: bool = False,
     *,
     allow_empty: bool = False,
+    storage_options: Optional[dict] = None,
 ) -> Cutout2D:
     """
     Takes one of more ASDF input files (`input_files`) and generates a cutout of designated size `cutout_size`
@@ -1967,8 +2080,9 @@ def asdf_cut(
 
     Parameters
     ----------
-    input_file : str | Path | S3Path
-        The input ASDF file.
+    input_files : str | Path | S3Path | list
+        The input ASDF file(s): local paths, S3 URIs, or HTTP(S) URLs of servers that
+        support ranged requests. An open binary file handle also works.
     ra : float
         The right ascension of the central cutout.
     dec : float
@@ -2012,6 +2126,9 @@ def asdf_cut(
         Optional, default False. If True, retain cutouts whose pixels are all zero and/or NaN,
         marking them with ``empty=True`` in their ASDF metadata (``EMPTY=True`` in FITS output).
         Non-overlapping requests are still rejected.
+    storage_options : dict
+        Default None. Extra fsspec options for opening remote files, e.g.
+        ``{"headers": {"Authorization": "token <MAST token>"}}`` for an HTTP(S) URL.
 
     Returns
     -------
@@ -2029,6 +2146,7 @@ def asdf_cut(
         lite=lite,
         verbose=verbose,
         allow_empty=allow_empty,
+        storage_options=storage_options,
     )
 
     if not write_file:  # Returns as Cutout2D objects

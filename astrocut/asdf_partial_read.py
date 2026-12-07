@@ -29,9 +29,12 @@ back to a normal (full-array) read.
 """
 
 import struct
+import time
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from .utils.utils import _redact_text
 
 # Guard against walking a malformed block forever.
 _MAX_CHUNKS = 1 << 20
@@ -46,6 +49,50 @@ _CHUNK_HEADER_BYTES = 8
 # data, whose chunk lengths vary and defeat the guess, to a few dozen 8-byte reads.
 _HEADERS_PER_BATCH = 4
 _WASTED_GUESS_BUDGET = 16
+
+
+# How many times to try a remote ranged read, and the wait before the first retry
+# (doubled for each later one). A retry sends the request to the original URL again, so
+# a download service that redirects to a short-lived signed link issues a fresh link.
+_REMOTE_READ_ATTEMPTS = 3
+_REMOTE_RETRY_WAIT = 0.25
+
+# HTTP statuses that will not change on a retry.
+_FINAL_HTTP_STATUSES = frozenset({400, 401, 404, 405, 416})
+
+
+def _with_retries(fetch):
+    """
+    Wrap ``fetch(start, end) -> bytes`` so that a failed remote read is tried again.
+
+    A file that does not exist, or a request the server rejects outright, is not retried.
+    Anything else, e.g. a timeout, a dropped connection or an expired signed redirect
+    (403), gets up to `_REMOTE_READ_ATTEMPTS` tries in all.
+    """
+
+    def fetch_with_retries(*args, **kwargs):
+        for attempt in range(_REMOTE_READ_ATTEMPTS):
+            try:
+                return fetch(*args, **kwargs)
+            except FileNotFoundError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                final = getattr(exc, "status", None) in _FINAL_HTTP_STATUSES
+                if final or attempt == _REMOTE_READ_ATTEMPTS - 1:
+                    raise
+                time.sleep(_REMOTE_RETRY_WAIT * 2**attempt)
+
+    return fetch_with_retries
+
+
+class RemoteReadError(OSError):
+    """
+    A ranged read of a remote file failed.
+
+    The partial reads raise this rather than returning None, because None tells the
+    caller to read the array the ordinary way. For a remote file that means fetching the
+    whole compressed block, which is tens of megabytes, after a network error.
+    """
 
 
 def _read_block(array):
@@ -97,6 +144,9 @@ class _RangedReader:
     def __init__(self, filesystem, path, cached_range=None):
         self._filesystem = filesystem
         self._path = path
+        self._cat_file = _with_retries(filesystem.cat_file)
+        # Network errors from reads that failed, including retries.
+        self.errors: List[BaseException] = []
         # Optional ``f(start, end) -> bytes | None`` serving ranges the open file has
         # already fetched, such as the first block header right after the ASDF tree.
         self._cached_range = cached_range
@@ -114,7 +164,13 @@ class _RangedReader:
         data = self._from_cache(offset, length)
         if data is not None:
             return data
-        return self._filesystem.cat_file(self._path, start=offset, end=offset + length)
+        try:
+            return self._cat_file(self._path, start=offset, end=offset + length)
+        except Exception as exc:  # noqa: BLE001
+            self.errors.append(exc)
+            raise RemoteReadError(
+                _redact_text(f"Could not read bytes {offset} to {offset + length} of {self._path}: {exc}")
+            ) from exc
 
     def read_many(self, ranges: Sequence[Tuple[int, int]]) -> List[Optional[bytes]]:
         """
@@ -141,10 +197,18 @@ class _RangedReader:
                     offset, length = ranges[i]
                     try:
                         fetched.append(self._filesystem.cat_file(self._path, start=offset, end=offset + length))
-                    except Exception:  # noqa: BLE001
-                        fetched.append(None)
+                    except Exception as exc:  # noqa: BLE001
+                        fetched.append(exc)
             for i, data in zip(missing, fetched):
-                results[i] = None if isinstance(data, BaseException) else data
+                if isinstance(data, BaseException):
+                    # Try a failed range again on its own, with retries.
+                    offset, length = ranges[i]
+                    try:
+                        data = self._cat_file(self._path, start=offset, end=offset + length)
+                    except Exception as exc:  # noqa: BLE001
+                        self.errors.append(exc)
+                        data = None
+                results[i] = data
         return results
 
 
@@ -331,7 +395,8 @@ def _read_byte_ranges(block: _Lz4Block, ranges: Sequence[Tuple[int, int]], out_b
     Each chunk is decompressed at most once, however many ranges it overlaps.
 
     Returns True if every byte in ``ranges`` was written, False if the fast path does
-    not apply (``out_bytes`` may then have been partly written).
+    not apply (``out_bytes`` may then have been partly written). Raises `RemoteReadError`
+    instead of returning False if a read of a remote file failed.
     """
     try:
         import lz4.block
@@ -342,10 +407,18 @@ def _read_byte_ranges(block: _Lz4Block, ranges: Sequence[Tuple[int, int]], out_b
     last_byte = ranges[-1][1]
     ranged_read = _ranged_reader(file_handle)
     position = file_handle.tell()
+
+    def give_up() -> bool:
+        """False, so the caller reads the array normally, unless a remote read failed."""
+        if ranged_read is not None and ranged_read.errors:
+            error = ranged_read.errors[-1]
+            raise RemoteReadError(_redact_text(f"Could not read the compressed chunks: {error}")) from error
+        return False
+
     try:
         table = _chunk_table(file_handle, ranged_read, block.data_offset, block.used_size, block.data_size, last_byte)
         if table is None:
-            return False
+            return give_up()
 
         # (compressed offset, compressed length, uncompressed length, uncompressed start)
         # of every chunk that overlaps one of the ranges.
@@ -374,7 +447,7 @@ def _read_byte_ranges(block: _Lz4Block, ranges: Sequence[Tuple[int, int]], out_b
         # Decompress each chunk and copy just its overlap with the ranges straight into the output.
         for (_, compressed_length, uncompressed_length, chunk_start), compressed in zip(needed, fetched):
             if compressed is None or len(compressed) != compressed_length:
-                return False
+                return give_up()
             raw = lz4.block.decompress(compressed)
             if len(raw) != uncompressed_length:
                 return False
@@ -388,8 +461,10 @@ def _read_byte_ranges(block: _Lz4Block, ranges: Sequence[Tuple[int, int]], out_b
                     )
         if chunk_end < last_byte:
             return False  # the chunks ran out before the last row
+    except RemoteReadError:
+        raise
     except Exception:  # noqa: BLE001
-        return False
+        return give_up()
     finally:
         try:
             file_handle.seek(position)
