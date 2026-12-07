@@ -1,3 +1,4 @@
+import contextvars
 import sys
 import threading
 import warnings
@@ -30,6 +31,9 @@ from . import __version__, log
 from .asdf_partial_read import read_row_bands
 from .exceptions import DataWarning, InputWarning, InvalidInputError, InvalidQueryError, ModuleWarning
 from .image_cutout import ImageCutout
+
+# The most cloud-hosted input files a lite cutout reads at once.
+_MAX_CONCURRENT_CLOUD_FILES = 8
 
 # How far the linear FITS WCS of a cutout may drift from the GWCS across the cutout
 # before astrocut fits a polynomial approximation instead. gwcs' own fit targets 0.25 pixels.
@@ -867,6 +871,20 @@ class ASDFCutout(ImageCutout):
 
         return files_to_include, coords_to_include
 
+    def _concurrent_reads(self, files: list) -> int:
+        """
+        Return how many input files to read at once: 1 unless reading them concurrently pays.
+
+        Reading a cloud-hosted file is mostly waiting on the network, so lite cutouts of
+        two or more cloud files are read concurrently. Full cutouts are not, since each
+        file then loads every full-size array into memory. Neither are local files,
+        whose reading is mostly Python work that threads cannot overlap.
+        """
+        if not self._lite:
+            return 1
+        n_cloud = sum(1 for file in files if _is_cloud_file(file))
+        return min(n_cloud, _MAX_CONCURRENT_CLOUD_FILES) if n_cloud > 1 else 1
+
     def cutout(self) -> Union[str, List[str], List[fits.HDUList]]:
         """
         Generate cutouts from a list of input images.
@@ -885,8 +903,27 @@ class ASDFCutout(ImageCutout):
         start_time = monotonic()
 
         # Cutout each input file
-        for file in self._input_files:
-            self._cutout_file(file)
+        files = list(self._input_files)
+        workers = self._concurrent_reads(files)
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                # The worker threads must see the same asdf configuration as the caller,
+                # and asdf keeps it per thread. If the caller has changed it in an
+                # `asdf.config_context`, read the files one at a time instead.
+                caller_config = asdf.get_config()
+                if pool.submit(asdf.get_config).result() is caller_config:
+                    # Each read runs in a copy of the caller's context variables (numpy's
+                    # error state, for one). Outcomes are stored, and warnings issued, in
+                    # input order, exactly as when reading one file at a time.
+                    contexts = [contextvars.copy_context() for _ in files]
+                    outcomes = pool.map(lambda context, file: context.run(self._read_cutouts, file), contexts, files)
+                    for file, outcome in zip(files, outcomes):
+                        self._store_cutouts(file, outcome)
+                else:
+                    workers = 1
+        if workers == 1:
+            for file in files:
+                self._cutout_file(file)
 
         # If no cutouts contain data, raise exception
         if not self.cutouts_by_file:
@@ -1415,13 +1452,50 @@ class ASDFCutout(ImageCutout):
 
     def _cutout_file(self, file: Union[str, Path, S3Path]):
         """
-        Create a cutout from a single input file.
+        Create the cutouts from a single input file.
 
         Parameters
         ----------
         file : str | Path | S3Path
-            The input file to create a cutout from.
+            The input file to create cutouts from.
         """
+        self._store_cutouts(file, self._read_cutouts(file))
+
+    def _store_cutouts(self, file: Union[str, Path, S3Path], outcome: list):
+        """
+        Record the outcome of `_read_cutouts` for one input file.
+
+        Stores each cutout and its ASDF tree, and issues each warning, in the order in
+        which `_read_cutouts` produced them.
+        """
+        input_file = str(file)
+        for event in outcome:
+            if event[0] == "warning":
+                warnings.warn(event[1], DataWarning)
+            else:
+                _, coord_key, data_cutout, tree = event
+                self.cutouts_by_file.setdefault(input_file, {})[coord_key] = data_cutout
+                self._asdf_trees.setdefault(input_file, {})[coord_key] = tree
+
+    def _read_cutouts(self, file: Union[str, Path, S3Path]) -> list:
+        """
+        Make the cutouts from a single input file without recording them.
+
+        Apart from its caches, nothing on ``self`` is changed, so different files can be
+        read at the same time. `_store_cutouts` then records the outcomes in input order.
+
+        Parameters
+        ----------
+        file : str | Path | S3Path
+            The input file to create cutouts from.
+
+        Returns
+        -------
+        outcome : list
+            In order, ``("warning", message)`` for each warning to issue, and
+            ``("cutout", coordinate key, Cutout2D, ASDF tree)`` for each cutout.
+        """
+        outcome = []
         input_file = str(file)
         cloud_file = None
         # If file comes from AWS cloud bucket, open it with fsspec and pass the file handle to ASDF.
@@ -1439,18 +1513,20 @@ class ASDFCutout(ImageCutout):
                 tree = af.tree
                 mission_tree = tree[self._mission_kwd] if self._mission_kwd in tree else None
                 if mission_tree is None:
-                    warnings.warn(
-                        f"File {input_file} does not contain the expected mission keyword '{self._mission_kwd}'. "
-                        "Skipping...",
-                        DataWarning,
+                    outcome.append(
+                        (
+                            "warning",
+                            f"File {input_file} does not contain the expected mission keyword "
+                            f"'{self._mission_kwd}'. Skipping...",
+                        )
                     )
-                    return
+                    return outcome
 
                 # Skip if the file does not contain a GWCS object
                 gwcs = mission_tree["meta"].get("wcs", None)
                 if gwcs is None:
-                    warnings.warn(f"File {input_file} does not contain a GWCS object. Skipping...", DataWarning)
-                    return
+                    outcome.append(("warning", f"File {input_file} does not contain a GWCS object. Skipping..."))
+                    return outcome
 
                 new_mission_tree = {"meta": mission_tree.get("meta", {})}
 
@@ -1473,13 +1549,14 @@ class ASDFCutout(ImageCutout):
                 new_mission_tree["data"] = self._stage_cutout_rows(new_mission_tree["data"], placements)
 
                 # For each requested coordinate, attempt to make a cutout if it overlaps
-                file_cutouts = {}  # dictionary to hold cutouts for this file, keyed by coordinate
                 for coord, pixel_coords, wcs in zip(self._coordinates, pixel_positions, wcs_list):
                     if any(np.isnan(pixel_coords)):
-                        warnings.warn(
-                            f"Coordinate {coord} is outside the footprint of file {input_file}. "
-                            "Skipping this coordinate for this file.",
-                            DataWarning,
+                        outcome.append(
+                            (
+                                "warning",
+                                f"Coordinate {coord} is outside the footprint of file {input_file}. "
+                                "Skipping this coordinate for this file.",
+                            )
                         )
                         continue
 
@@ -1491,34 +1568,31 @@ class ASDFCutout(ImageCutout):
                     try:
                         data_cutout = self._get_cutout_data(coord_mission_tree, wcs, pixel_coords)
                     except NoOverlapError:
-                        warnings.warn(
-                            f"Cutout of {input_file} at {coord} does not overlap the image. "
-                            "Skipping this coordinate for this file.",
-                            DataWarning,
-                        )
                         # Skip coordinates that do not overlap this file
+                        outcome.append(
+                            (
+                                "warning",
+                                f"Cutout of {input_file} at {coord} does not overlap the image. "
+                                "Skipping this coordinate for this file.",
+                            )
+                        )
                         continue
 
                     data = data_cutout.data
                     is_empty = not np.any(np.nan_to_num(data, nan=0.0))
                     if is_empty and not self._allow_empty:
                         # No useful data for this coordinate in this file
-                        warnings.warn(f"Cutout of {input_file} at {coord} contains no data, skipping...", DataWarning)
+                        outcome.append(("warning", f"Cutout of {input_file} at {coord} contains no data, skipping..."))
                         continue
 
-                    # Store the Cutout2D object and associated metadata
                     coord_key = coord.to_string(precision=8)
-                    file_cutouts[coord_key] = data_cutout
-                    self.cutouts_by_file.setdefault(input_file, {})[coord_key] = data_cutout
-
                     sliced_gwcs = self._slice_gwcs(data_cutout, gwcs)
 
                     if self._lite:
                         lite_meta = {"wcs": sliced_gwcs, "orig_file": input_file, "coordinate": coord_key}
                         if is_empty:
                             lite_meta["empty"] = True
-                        lite_tree = {self._mission_kwd: {"meta": lite_meta, "data": data}}
-                        self._asdf_trees.setdefault(input_file, {})[coord_key] = lite_tree
+                        tree = {self._mission_kwd: {"meta": lite_meta, "data": data}}
                     else:
                         coord_mission_tree["meta"]["wcs"] = sliced_gwcs
                         self._update_wcsinfo(coord_mission_tree["meta"], sliced_gwcs)
@@ -1526,7 +1600,11 @@ class ASDFCutout(ImageCutout):
                         coord_mission_tree["meta"]["coordinate"] = coord_key
                         if is_empty:
                             coord_mission_tree["meta"]["empty"] = True
-                        self._asdf_trees.setdefault(input_file, {})[coord_key] = {self._mission_kwd: coord_mission_tree}
+                        tree = {self._mission_kwd: coord_mission_tree}
+
+                    # Store the Cutout2D object and associated metadata
+                    outcome.append(("cutout", coord_key, data_cutout, tree))
+        return outcome
 
     def _make_cutout_filename(self, file: str, output_format: str, coord: str) -> str:
         """

@@ -1,4 +1,5 @@
 import io
+import threading
 import warnings
 import zipfile
 from pathlib import Path
@@ -1273,3 +1274,91 @@ def test_cloud_cache_first_block_is_bounded():
     straddle = (_CLOUD_FIRST_BLOCK_BYTES - 100, _CLOUD_FIRST_BLOCK_BYTES + 100)
     assert cache._fetch(*straddle) == content[slice(*straddle)]
     assert len(fetches) == 3
+
+
+@pytest.fixture
+def mixed_inputs(images, tmp_path):
+    """Good images interleaved with files that are skipped with a warning, in a known order."""
+    no_mission = tmp_path / "no_mission.asdf"
+    asdf.AsdfFile({"other": {"data": np.zeros((5, 5))}}).write_to(no_mission)
+    no_gwcs = tmp_path / "no_gwcs.asdf"
+    asdf.AsdfFile({"roman": {"meta": {}, "data": np.zeros((5, 5))}}).write_to(no_gwcs)
+    return [images[0], no_mission, images[1], no_gwcs, images[2]]
+
+
+def _read_threads(monkeypatch):
+    """Record the name of the thread each input file is read on."""
+    threads = []
+    original = ASDFCutout._read_cutouts
+
+    def recording(self, file):
+        threads.append(threading.current_thread().name)
+        return original(self, file)
+
+    monkeypatch.setattr(ASDFCutout, "_read_cutouts", recording)
+    return threads
+
+
+@pytest.mark.parametrize("several", [False, True])
+def test_asdf_cutout_concurrent_reads_match_sequential(mixed_inputs, center_coord, multi_coord, several, monkeypatch):
+    """Reading inputs concurrently stores the same cutouts, in the same order, with the same warnings."""
+    # Several coordinates, one of them off every image, so each file gives cutouts and warnings.
+    coordinates = multi_coord + ["10.0 10.0"] if several else center_coord
+    with pytest.warns(DataWarning) as sequential_warnings:
+        sequential = ASDFCutout(mixed_inputs, coordinates, 10)
+
+    threads = _read_threads(monkeypatch)
+    monkeypatch.setattr(ASDFCutout, "_concurrent_reads", lambda self, files: 3)
+    with pytest.warns(DataWarning) as concurrent_warnings:
+        concurrent = ASDFCutout(mixed_inputs, coordinates, 10)
+
+    assert len(threads) == len(mixed_inputs)
+    assert threading.main_thread().name not in threads
+    assert list(concurrent.cutouts_by_file) == list(sequential.cutouts_by_file) == [str(f) for f in mixed_inputs[::2]]
+    assert len(concurrent.cutouts) == len(sequential.cutouts)
+    assert len(sequential.cutouts) > 3 if several else len(sequential.cutouts) == 3
+    for ours, theirs in zip(concurrent.cutouts, sequential.cutouts, strict=True):
+        assert ours["file"] == theirs["file"]
+        assert ours["coordinate"].to_string(precision=8) == theirs["coordinate"].to_string(precision=8)
+        np.testing.assert_array_equal(ours["cutout"].data, theirs["cutout"].data)
+        assert ours["cutout"].slices_original == theirs["cutout"].slices_original
+    assert concurrent._asdf_trees.keys() == sequential._asdf_trees.keys()
+    assert [str(w.message) for w in concurrent_warnings] == [str(w.message) for w in sequential_warnings]
+    assert len(sequential_warnings) > 2 if several else len(sequential_warnings) == 2
+
+
+def test_asdf_cutout_concurrent_reads_respect_caller_config(images, center_coord, cutout_size, monkeypatch):
+    """Inside the caller's own asdf configuration context, inputs are read on the caller's thread."""
+    threads = _read_threads(monkeypatch)
+    monkeypatch.setattr(ASDFCutout, "_concurrent_reads", lambda self, files: 3)
+    with asdf.config_context():
+        cutout = ASDFCutout(images, center_coord, cutout_size)
+    assert len(cutout.cutouts) == 3
+    assert threads == [threading.main_thread().name] * 3
+
+
+def test_asdf_cutout_concurrent_reads_policy(images, center_coord, cutout_size):
+    """Only lite cutouts of two or more cloud files are read concurrently, at most eight at a time."""
+    cutout = ASDFCutout(images, center_coord, cutout_size)
+    remote = [f"s3://bucket/file_{i}.asdf" for i in range(12)]
+    assert cutout._concurrent_reads(images) == 1
+    assert cutout._concurrent_reads(remote[:1] + list(images)) == 1
+    assert cutout._concurrent_reads(remote[:2]) == 2
+    assert cutout._concurrent_reads(remote) == 8
+    cutout._lite = False
+    assert cutout._concurrent_reads(remote) == 1
+
+
+def test_asdf_cutout_concurrent_read_error_propagates(images, center_coord, cutout_size, monkeypatch):
+    """An error reading one input still reaches the caller when inputs are read concurrently."""
+    original = ASDFCutout._read_cutouts
+
+    def failing(self, file):
+        if file == images[1]:
+            raise OSError("cannot read")
+        return original(self, file)
+
+    monkeypatch.setattr(ASDFCutout, "_read_cutouts", failing)
+    monkeypatch.setattr(ASDFCutout, "_concurrent_reads", lambda self, files: 3)
+    with pytest.raises(OSError, match="cannot read"):
+        ASDFCutout(images, center_coord, cutout_size)

@@ -19,6 +19,8 @@ Unreleased
 - ``ASDFCutout`` reads S3 files with a 1 MB read-ahead instead of the s3fs default of 50 MiB, and fetches the
   start and the end of each file once, together. A lite cutout of a Roman exposure on S3 now fetches about 9 MB
   instead of about 113 MB.
+- A lite ``ASDFCutout`` of two or more S3 files reads up to eight of the files at the same time. The cutouts
+  and warnings come out in the same order as before.
 - Bugfix so moving-target cutouts no longer keep full-size extra copies of each footprint while building the TPF and centering on the path. [#216]
 - Bugfix so cube cutouts release memory when dropped by breaking the ``CubeCutoutInstance`` parent reference cycle. [#214]
 
