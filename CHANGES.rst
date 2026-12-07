@@ -8,6 +8,11 @@ Unreleased
 - ``ASDFCutout`` no longer validates input files or cutouts against their ASDF schemas by default. The new
   class attributes ``validate_on_read`` and ``validate_output`` turn validation back on. The ``validate_output``
   argument of ``write_as_asdf`` was documented before but did nothing, and now works.
+- ``ASDFCutout`` builds the FITS WCS of each cutout from the GWCS at the cutout, instead of fitting SIP
+  polynomials to the GWCS over the whole detector. A small cutout gets a linear TAN WCS that agrees with the
+  GWCS to within 0.05 pixel over the cutout. A larger cutout gets a SIP fit over the cutout and a margin around
+  it. When the cutout size is an angle, it is converted to pixels with the pixel scale at the cutout. The pixel
+  values and the GWCS in the cutouts are unchanged.
 - Bugfix so moving-target cutouts no longer keep full-size extra copies of each footprint while building the TPF and centering on the path. [#216]
 - Bugfix so cube cutouts release memory when dropped by breaking the ``CubeCutoutInstance`` parent reference cycle. [#214]
 

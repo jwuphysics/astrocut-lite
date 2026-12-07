@@ -1085,3 +1085,93 @@ def test_asdf_cutout_loads_extensions_once(images, center_coord, cutout_size):
             cutout = ASDFCutout(images, center_coord, cutout_size)
         assert len(cutout.cutouts) == 3
         assert loader.call_count == 1
+
+
+def make_distorted_gwcs(nx=2000, ny=2000, ra=30.0, dec=45.0):
+    """A GWCS with a quadratic distortion, so that a linear FITS WCS only holds over small cutouts."""
+    distortion = models.Mapping((0, 1, 0, 1)) | (
+        models.Polynomial2D(2, c1_0=1, c2_0=2e-5, c1_1=1e-5, c0_2=1e-5)
+        & models.Polynomial2D(2, c0_1=1, c2_0=1e-5, c1_1=2e-5, c0_2=-1e-5)
+    )
+    det2sky = (
+        (models.Shift(-nx / 2) & models.Shift(-ny / 2))
+        | distortion
+        | (models.Scale(0.1 / 3600.0) & models.Scale(0.1 / 3600.0))
+        | models.Pix2Sky_TAN()
+        | models.RotateNative2Celestial(ra, dec, 180.0)
+    )
+    detector_frame = coordinate_frames.Frame2D(name="detector", axes_names=("x", "y"), unit=(u.pix, u.pix))
+    sky_frame = coordinate_frames.CelestialFrame(reference_frame=coord.ICRS(), name="world", unit=(u.deg, u.deg))
+    gwcsobj = wcs.WCS([(detector_frame, det2sky), (sky_frame, None)])
+    gwcsobj.bounding_box = ((0, nx), (0, ny))
+    return gwcsobj
+
+
+def _bare_cutout(cutout_size):
+    """An ASDFCutout with only what the FITS WCS methods need."""
+    cutout = ASDFCutout.__new__(ASDFCutout)  # create instance without calling __init__
+    cutout._gwcs_to_fits_cache = {}
+    cutout._cutout_size = cutout.parse_size_input(cutout_size)
+    return cutout
+
+
+def _max_error_pixels(gwcsobj, fits_wcs, center, extent, scale_arcsec=0.1):
+    """Largest distance between the FITS WCS and the GWCS over a square cutout, in pixels."""
+    offsets = np.linspace(-extent / 2, extent / 2, 9)
+    xs, ys = np.meshgrid(center[0] + offsets, center[1] + offsets)
+    lon, lat = gwcsobj(xs, ys, with_bounding_box=False)
+    approx_lon, approx_lat = fits_wcs.all_pix2world(xs, ys, 0)
+    separation = np.hypot((approx_lon - lon) * np.cos(np.radians(lat)), approx_lat - lat) * 3600
+    return separation.max() / scale_arcsec
+
+
+@pytest.mark.parametrize("size", [25, 101, 600])
+def test_fits_wcs_for_cutouts_follows_the_gwcs(size):
+    """A small cutout keeps the linear FITS WCS, larger ones are fitted, and all stay close to the GWCS."""
+    gwcsobj = make_distorted_gwcs()
+    positions = [(1000.0, 1000.0), (1700.3, 250.8), (300.0, 1800.0)]
+    with patch.object(ASDFCutout, "_fitted_fits_wcs", autospec=True, side_effect=ASDFCutout._fitted_fits_wcs) as fit:
+        wcs_list = _bare_cutout(size)._fits_wcs_for_cutouts(gwcsobj, positions)
+    fitted = [call.args[2] for call in fit.call_args_list]
+
+    for position, fits_wcs in zip(positions, wcs_list):
+        error = _max_error_pixels(gwcsobj, fits_wcs, position, size)
+        # The distortion here bends a 101 pixel cutout by about 0.1 pixel, so only the
+        # 25 pixel cutouts keep the linear WCS.
+        linear = position not in fitted
+        assert linear == (size == 25)
+        assert error <= (0.05 if linear else 0.25), f"{error:.3f} pixels at {position}"
+        if size == 600:
+            assert fits_wcs.sip is not None
+
+
+def test_fits_wcs_for_cutouts_batches_gwcs_evaluations():
+    """All the cutouts on a file cost one GWCS evaluation for a size in pixels, two for an angle."""
+    from astrocut.asdf_cutout import _center_pixels, _local_linear_wcs
+
+    gwcsobj = make_distorted_gwcs()
+    positions = [(1000.0, 1000.0), (1700.3, 250.8), (300.0, 1800.0), (np.nan, np.nan)]
+
+    with patch.object(wcs.WCS, "__call__", autospec=True, side_effect=wcs.WCS.__call__) as forward:
+        wcs_list = _bare_cutout(25)._fits_wcs_for_cutouts(gwcsobj, positions)
+    assert forward.call_count == 1
+    assert wcs_list[-1] is None  # a position off the image gets no WCS
+
+    # Batching does not change the answer.
+    for position, fits_wcs in zip(positions[:3], wcs_list):
+        reference = _local_linear_wcs(gwcsobj, position)
+        np.testing.assert_allclose(fits_wcs.wcs.cd, reference.wcs.cd, rtol=1e-12)
+        np.testing.assert_allclose(fits_wcs.wcs.crval, reference.wcs.crval, rtol=1e-12)
+
+    with patch.object(wcs.WCS, "__call__", autospec=True, side_effect=wcs.WCS.__call__) as forward:
+        _bare_cutout([2.5, 2.5] * u.arcsec)._fits_wcs_for_cutouts(gwcsobj, positions)
+    assert forward.call_count == 2
+
+    # The pixel positions of several coordinates come from one call to the inverse.
+    __, simple = make_fake(1000, 1000, 30.0, 45.0)
+    ra, dec = simple([100.5, 400.2, 900.0], [200.0, 650.7, 30.1])
+    with patch.object(wcs.WCS, "invert", autospec=True, side_effect=wcs.WCS.invert) as inverse:
+        centers = _center_pixels(simple, ra, dec)
+    assert inverse.call_count == 1
+    for center, (r, d) in zip(centers, zip(ra, dec)):
+        np.testing.assert_allclose(center, get_center_pixel(simple, r, d))

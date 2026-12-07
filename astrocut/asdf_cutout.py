@@ -9,6 +9,7 @@ from time import monotonic
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import asdf
+import astropy.units as u
 import gwcs
 import numpy as np
 from asdf.tags.core.ndarray import NDArrayType
@@ -28,6 +29,10 @@ from . import __version__, log
 from .asdf_partial_read import read_row_bands
 from .exceptions import DataWarning, InputWarning, InvalidInputError, InvalidQueryError, ModuleWarning
 from .image_cutout import ImageCutout
+
+# How far the linear FITS WCS of a cutout may drift from the GWCS across the cutout
+# before astrocut fits a polynomial approximation instead. gwcs' own fit targets 0.25 pixels.
+LINEAR_WCS_TOLERANCE_PIXELS = 0.05
 
 _VALIDATION_PATCH_LOCK = threading.Lock()
 _validation_patch_state = {"depth": 0, "original": None}
@@ -861,6 +866,103 @@ class ASDFCutout(ImageCutout):
         self._gwcs_to_fits_cache[gwcsobj] = wcs_updated
         return wcs_updated
 
+    def _fits_wcs_for_cutouts(
+        self, gwcsobj: gwcs.wcs.WCS, pixel_positions: List[Tuple[float, float]]
+    ) -> List[Optional[WCS]]:
+        """
+        Build the FITS WCS of each cutout from the GWCS at the cutout.
+
+        For each cutout, the GWCS is evaluated at the cutout center and one pixel to each
+        side, and these five points give a TAN projection with a CD matrix and no SIP
+        terms. That WCS is kept if it agrees with the GWCS to within
+        `LINEAR_WCS_TOLERANCE_PIXELS` at the four corners of the cutout. Otherwise SIP
+        polynomials are fitted to the GWCS over the cutout and a margin around it, or over
+        the whole detector when the cutout is nearly as large as the detector.
+
+        The GWCS costs about the same to evaluate at one point as at many, so the points of
+        all the cutouts go through it together: in one call when the cutout size is in
+        pixels, and in two when it is an angle, which needs the pixel scale first.
+
+        Parameters
+        ----------
+        gwcsobj : gwcs.wcs.WCS
+            The GWCS of the input file.
+        pixel_positions : list
+            The (x, y) pixel position of each cutout center. Positions that are not finite
+            get None.
+
+        Returns
+        -------
+        wcs_list : list
+            A `~astropy.wcs.WCS` for each position, or None.
+        """
+        wcs_list: List[Optional[WCS]] = [None] * len(pixel_positions)
+        valid = [i for i, position in enumerate(pixel_positions) if np.all(np.isfinite(position))]
+        if not valid:
+            return wcs_list
+
+        def evaluate(point_sets):
+            """Evaluate the GWCS at several sets of pixels in one call, and split the result."""
+            sky = _evaluate_gwcs(
+                gwcsobj, np.concatenate([x for x, _ in point_sets]), np.concatenate([y for _, y in point_sets])
+            )
+            if sky is None:
+                return [None] * len(point_sets)
+            out, start = [], 0
+            for x, _ in point_sets:
+                out.append((sky[0][start : start + len(x)], sky[1][start : start + len(x)]))
+                start += len(x)
+            return out
+
+        extent = _cutout_extent_pixels(None, self._cutout_size)  # None for an angular size
+        stencils = [_linearization_stencil(pixel_positions[i]) for i in valid]
+        if extent is not None:
+            corners = [_cutout_corners(pixel_positions[i], extent) for i in valid]
+            sky = evaluate(stencils + corners)
+            stencil_sky, corner_sky = sky[: len(valid)], sky[len(valid) :]
+            local = [_local_linear_wcs(gwcsobj, pixel_positions[i], s) for i, s in zip(valid, stencil_sky)]
+            extents = [extent] * len(valid)
+        else:
+            stencil_sky = evaluate(stencils)
+            local = [_local_linear_wcs(gwcsobj, pixel_positions[i], s) for i, s in zip(valid, stencil_sky)]
+            extents = [_cutout_extent_pixels(w, self._cutout_size) for w in local]
+            measurable = [j for j, (w, e) in enumerate(zip(local, extents)) if w is not None and e is not None]
+            corner_sky = [None] * len(valid)
+            if measurable:
+                sky = evaluate([_cutout_corners(pixel_positions[valid[j]], extents[j]) for j in measurable])
+                for j, corner in zip(measurable, sky):
+                    corner_sky[j] = corner
+
+        for j, i in enumerate(valid):
+            wcs_local, cutout_extent = local[j], extents[j]
+            if wcs_local is not None and cutout_extent is not None and corner_sky[j] is not None:
+                error = _linear_wcs_error_pixels(gwcsobj, wcs_local, pixel_positions[i], cutout_extent, corner_sky[j])
+                if error is not None and error <= LINEAR_WCS_TOLERANCE_PIXELS:
+                    wcs_list[i] = wcs_local
+                    continue
+            wcs_list[i] = self._fitted_fits_wcs(gwcsobj, pixel_positions[i], cutout_extent)
+        return wcs_list
+
+    def _fitted_fits_wcs(self, gwcsobj: gwcs.wcs.WCS, pixel_position: Tuple[float, float], extent) -> WCS:
+        """
+        Fit SIP polynomials to the GWCS over a cutout and a margin around it.
+
+        Fitting over the cutout, rather than over the whole detector, is faster and more
+        accurate where the cutout is. When the cutout is nearly as large as the detector,
+        or its size in pixels is unknown, the whole detector is fitted, once per file.
+        """
+        bounding_box = _local_bounding_box(gwcsobj, pixel_position, extent)
+        if bounding_box is None:
+            return self._convert_gwcs_to_fits_wcs(gwcsobj)
+
+        header = gwcsobj.to_fits_sip(bounding_box=bounding_box)
+        for k in ["cpdis1", "cpdis2", "det2im1", "det2im2", "sip"]:
+            if k not in header:
+                header[k] = "na"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return WCS(header)
+
     def _get_fill_value(self, dtype: np.dtype) -> Union[int, float]:
         """
         Get the appropriate fill value for a given data type, converting if necessary.
@@ -1251,19 +1353,20 @@ class ASDFCutout(ImageCutout):
                         if value.shape[-2:] == data_shape[-2:]:
                             new_mission_tree[key] = value
 
-                # Find where each requested coordinate falls on the image
-                wcs = self._convert_gwcs_to_fits_wcs(gwcs)
-                pixel_positions = [
-                    get_center_pixel(gwcs, coord.ra.value, coord.dec.value) for coord in self._coordinates
-                ]
+                # Find where each requested coordinate falls on the image, and build the FITS WCS
+                # of each cutout from the GWCS there
+                pixel_positions = _center_pixels(
+                    gwcs, [coord.ra.deg for coord in self._coordinates], [coord.dec.deg for coord in self._coordinates]
+                )
+                wcs_list = self._fits_wcs_for_cutouts(gwcs, pixel_positions)
 
                 # Read only the rows of the science array that the cutouts need
-                placements = [(position, wcs) for position in pixel_positions if not any(np.isnan(position))]
+                placements = [(position, wcs) for position, wcs in zip(pixel_positions, wcs_list) if wcs is not None]
                 new_mission_tree["data"] = self._stage_cutout_rows(new_mission_tree["data"], placements)
 
                 # For each requested coordinate, attempt to make a cutout if it overlaps
                 file_cutouts = {}  # dictionary to hold cutouts for this file, keyed by coordinate
-                for coord, pixel_coords in zip(self._coordinates, pixel_positions):
+                for coord, pixel_coords, wcs in zip(self._coordinates, pixel_positions, wcs_list):
                     if any(np.isnan(pixel_coords)):
                         warnings.warn(
                             f"Coordinate {coord} is outside the footprint of file {input_file}. "
@@ -1757,6 +1860,218 @@ def asdf_cut(
         raise InvalidInputError(
             f'Output format {output_format} is not recognized. Valid options are ".asdf" and ".fits".'
         )
+
+
+def _detector_limits(gwcsobj: gwcs.wcs.WCS) -> Optional[Tuple[Tuple[float, float], ...]]:
+    """Return the GWCS bounding box as ``((xmin, xmax), (ymin, ymax))``, or None."""
+    try:
+        bounding_box = gwcsobj.bounding_box
+        if bounding_box is None:
+            return None
+        intervals = bounding_box.bounding_box(order="F")
+        limits = tuple((float(low), float(high)) for low, high in intervals)
+    except Exception:  # noqa: BLE001 - an unusual GWCS just gets the default treatment
+        return None
+    return limits if len(limits) == 2 else None
+
+
+def _tangent_plane_offsets(lon, lat, lon0: float, lat0: float):
+    """Gnomonic (TAN) standard coordinates of ``(lon, lat)`` about ``(lon0, lat0)``, in degrees."""
+    ra = np.radians(lon)
+    dec = np.radians(lat)
+    ra0 = np.radians(lon0)
+    dec0 = np.radians(lat0)
+    delta = ra - ra0
+    cos_c = np.sin(dec0) * np.sin(dec) + np.cos(dec0) * np.cos(dec) * np.cos(delta)
+    xi = np.cos(dec) * np.sin(delta) / cos_c
+    eta = (np.cos(dec0) * np.sin(dec) - np.sin(dec0) * np.cos(dec) * np.cos(delta)) / cos_c
+    return np.degrees(xi), np.degrees(eta)
+
+
+def _evaluate_gwcs(gwcsobj: gwcs.wcs.WCS, xs: np.ndarray, ys: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """
+    Evaluate the GWCS forward transform at pixel positions, ignoring its bounding box.
+
+    Returns ``(lon, lat)`` as float arrays, or None if the transform raises. A call costs
+    about the same for one point as for a dozen, since nearly all of it is the overhead
+    of walking the transform pipeline, so callers batch their points into one call.
+    """
+    try:
+        lon, lat = gwcsobj(xs, ys, with_bounding_box=False)
+    except Exception:  # noqa: BLE001 - an unusual GWCS just gets the fitted approximation
+        return None
+    return np.asarray(lon, dtype=float), np.asarray(lat, dtype=float)
+
+
+def _linearization_stencil(pixel_coords: Tuple[float, float], step: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
+    """The five pixels a local linearization samples: the center, then +-x, then +-y."""
+    x0, y0 = pixel_coords
+    return np.array([x0, x0 + step, x0 - step, x0, x0]), np.array([y0, y0, y0, y0 + step, y0 - step])
+
+
+def _cutout_corners(pixel_coords: Tuple[float, float], extent: float) -> Tuple[np.ndarray, np.ndarray]:
+    """The four corners of a square of side ``extent`` pixels centered on ``pixel_coords``."""
+    x0, y0 = pixel_coords
+    half = extent / 2
+    xs = np.array([x0 - half, x0 + half, x0 - half, x0 + half])
+    ys = np.array([y0 - half, y0 - half, y0 + half, y0 + half])
+    return xs, ys
+
+
+def _local_linear_wcs(
+    gwcsobj: gwcs.wcs.WCS,
+    pixel_coords: Tuple[float, float],
+    stencil_sky: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+) -> Optional[WCS]:
+    """
+    Build a plain TAN WCS tangent to the GWCS at ``pixel_coords``, or None.
+
+    This is the linearization of the GWCS at the cutout position: five evaluations of
+    the forward transform, versus the polynomial fit over a sampling grid that
+    `~gwcs.wcs.WCS.to_fits_sip` performs. It is only valid near ``pixel_coords``, so
+    the caller must check it against the GWCS over the cutout footprint before using it.
+
+    ``stencil_sky`` may carry the GWCS already evaluated at `_linearization_stencil`,
+    so that a caller can batch those evaluations with others.
+    """
+    x0, y0 = pixel_coords
+    step = 1.0
+    if stencil_sky is None:
+        stencil_sky = _evaluate_gwcs(gwcsobj, *_linearization_stencil(pixel_coords, step))
+        if stencil_sky is None:
+            return None
+    lon, lat = stencil_sky
+    if not (np.all(np.isfinite(lon)) and np.all(np.isfinite(lat))):
+        return None
+
+    lon0, lat0 = float(lon[0]), float(lat[0])
+    xi, eta = _tangent_plane_offsets(lon, lat, lon0, lat0)
+    cd = np.array(
+        [
+            [(xi[1] - xi[2]) / (2 * step), (xi[3] - xi[4]) / (2 * step)],
+            [(eta[1] - eta[2]) / (2 * step), (eta[3] - eta[4]) / (2 * step)],
+        ]
+    )
+    if not np.all(np.isfinite(cd)) or abs(np.linalg.det(cd)) == 0:
+        return None
+
+    wcs_local = WCS(naxis=2)
+    wcs_local.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs_local.wcs.cunit = ["deg", "deg"]
+    wcs_local.wcs.crpix = [x0 + 1.0, y0 + 1.0]
+    wcs_local.wcs.crval = [lon0, lat0]
+    wcs_local.wcs.cd = cd
+    return wcs_local
+
+
+def _linear_wcs_error_pixels(
+    gwcsobj: gwcs.wcs.WCS,
+    wcs_local: WCS,
+    pixel_coords: Tuple[float, float],
+    extent: float,
+    corner_sky: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+) -> Optional[float]:
+    """
+    Largest disagreement between ``wcs_local`` and the GWCS over the cutout, in pixels.
+
+    ``corner_sky`` may carry the GWCS already evaluated at `_cutout_corners`.
+    """
+    xs, ys = _cutout_corners(pixel_coords, extent)
+    if corner_sky is None:
+        corner_sky = _evaluate_gwcs(gwcsobj, xs, ys)
+        if corner_sky is None:
+            return None
+    lon, lat = corner_sky
+    try:
+        approx_lon, approx_lat = wcs_local.all_pix2world(xs, ys, 0)
+    except Exception:  # noqa: BLE001
+        return None
+    if not (np.all(np.isfinite(lon)) and np.all(np.isfinite(approx_lon))):
+        return None
+
+    separation = np.hypot(
+        (approx_lon - lon) * np.cos(np.radians(lat)),
+        approx_lat - lat,
+    )
+    scale = np.sqrt(abs(np.linalg.det(wcs_local.wcs.cd)))
+    if scale <= 0:
+        return None
+    return float(np.max(separation) / scale)
+
+
+def _cutout_extent_pixels(wcs_local: Optional[WCS], cutout_size) -> Optional[float]:
+    """Return the largest cutout dimension in pixels, or None if it cannot be determined."""
+    extents = []
+    scale = None
+    for dim in np.atleast_1d(cutout_size):
+        if isinstance(dim, Quantity):
+            if dim.unit == u.pix:
+                extents.append(abs(float(dim.value)))
+            elif dim.unit.physical_type == "angle":
+                if scale is None:
+                    if wcs_local is None:
+                        return None
+                    scale = float(np.sqrt(abs(np.linalg.det(wcs_local.wcs.cd))))
+                    if scale <= 0:
+                        return None
+                extents.append(abs(float(dim.to_value(u.deg))) / scale)
+            else:
+                return None
+        else:
+            extents.append(abs(float(dim)))
+    if not extents:
+        return None
+    largest = max(extents)
+    return largest if np.isfinite(largest) else None
+
+
+def _local_bounding_box(
+    gwcsobj: gwcs.wcs.WCS,
+    pixel_coords: Tuple[float, float],
+    extent: Optional[float],
+    margin: float = 16.0,
+    min_half_width: float = 64.0,
+) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """
+    Return a bounding box around ``pixel_coords`` that covers the cutout, or None.
+
+    Fitting a FITS approximation to the whole detector costs the same whether the
+    cutout is 25 pixels or 2000; restricting the fit to the neighborhood the cutout
+    actually occupies is both cheaper and more accurate there. Returns None -- meaning
+    "fit the whole detector" -- when the cutout size cannot be resolved to pixels or
+    when the neighborhood is not usefully smaller than the detector.
+    """
+    x, y = pixel_coords
+    if not (np.isfinite(x) and np.isfinite(y)):
+        return None
+    if extent is None:
+        return None
+
+    half_width = max(extent / 2 + margin, min_half_width)
+    box = [(x - half_width, x + half_width), (y - half_width, y + half_width)]
+
+    limits = _detector_limits(gwcsobj)
+    if limits is not None:
+        box = [(max(low, limit[0]), min(high, limit[1])) for (low, high), limit in zip(box, limits)]
+        if any(high - low < 2 * min_half_width for low, high in box):
+            return None  # the cutout is comparable to the detector; fit it all
+        if all(low <= limit[0] and high >= limit[1] for (low, high), limit in zip(box, limits)):
+            return None
+
+    return (box[0], box[1])
+
+
+def _center_pixels(gwcsobj: gwcs.wcs.WCS, ras, decs) -> List[Tuple[float, float]]:
+    """
+    Return the (x, y) pixel position of each sky position, from one call to the GWCS inverse.
+
+    A call costs about the same for one position as for many, so the positions of all the
+    coordinates on a file go through the GWCS together. See `get_center_pixel`.
+    """
+    xs, ys = gwcsobj.invert(np.asarray(ras, dtype=float), np.asarray(decs, dtype=float), with_bounding_box=False)
+    xs = np.atleast_1d(xs.value if isinstance(xs, Quantity) else xs)
+    ys = np.atleast_1d(ys.value if isinstance(ys, Quantity) else ys)
+    return [(float(x), float(y)) for x, y in zip(xs, ys)]
 
 
 def get_center_pixel(gwcsobj: gwcs.wcs.WCS, ra: float, dec: float) -> Tuple[int, int]:
