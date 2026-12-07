@@ -1,6 +1,7 @@
 import sys
+import threading
 import warnings
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
@@ -27,6 +28,44 @@ from . import __version__, log
 from .asdf_partial_read import read_row_bands
 from .exceptions import DataWarning, InputWarning, InvalidInputError, InvalidQueryError, ModuleWarning
 from .image_cutout import ImageCutout
+
+_VALIDATION_PATCH_LOCK = threading.Lock()
+_validation_patch_state = {"depth": 0, "original": None}
+
+
+def _skip_validation(*args, **kwargs):
+    """Stand-in for `asdf.schema.validate` that validates nothing."""
+
+
+@contextmanager
+def skip_asdf_write_validation():
+    """
+    Temporarily stop asdf from validating trees against their schemas as it writes them.
+
+    `asdf.yamlutil.dump_tree` always validates and offers no supported way to turn
+    that off. For a cutout, the validation costs more than reading the data and making
+    the cutout put together, and nearly all of it is spent checking a GWCS that came out
+    of an input file that was already valid. Skipping it can only let an invalid tree go
+    unreported. It cannot change what is written.
+
+    The patch is process-wide while it is held, so an unrelated asdf write in another
+    thread skips validation too. Nested uses are reference counted.
+    """
+    from asdf import yamlutil
+
+    with _VALIDATION_PATCH_LOCK:
+        if _validation_patch_state["depth"] == 0:
+            _validation_patch_state["original"] = yamlutil.schema.validate
+            yamlutil.schema.validate = _skip_validation
+        _validation_patch_state["depth"] += 1
+    try:
+        yield
+    finally:
+        with _VALIDATION_PATCH_LOCK:
+            _validation_patch_state["depth"] -= 1
+            if _validation_patch_state["depth"] == 0:
+                yamlutil.schema.validate = _validation_patch_state["original"]
+                _validation_patch_state["original"] = None
 
 
 class ASDFCutout(ImageCutout):
@@ -90,6 +129,16 @@ class ASDFCutout(ImageCutout):
     write_as_asdf(output_dir)
         Write the cutouts to disk or memory in ASDF format.
     """
+
+    # Whether to validate input files against their ASDF schemas when opening them.
+    # Off by default, as in asdf 6: it is more than half the cost of opening a Roman
+    # exposure, and a cutout only reads the science array and its WCS.
+    validate_on_read = False
+
+    # Whether to validate the cutouts against ASDF schemas as they are written.
+    # Off by default: astrocut assembles the output tree itself from data that was
+    # already validated when the input file was written.
+    validate_output = False
 
     def __init__(
         self,
@@ -425,7 +474,8 @@ class ASDFCutout(ImageCutout):
             hdul = fits.HDUList([primary_hdu, image_hdu])
 
             if self._asdf_in_fits is not None:
-                hdul = self._asdf_in_fits.to_hdulist(tree, hdul)
+                with self._output_validation_context():
+                    hdul = self._asdf_in_fits.to_hdulist(tree, hdul)
 
             yield file, coord_obj, hdul
 
@@ -1113,6 +1163,46 @@ class ASDFCutout(ImageCutout):
 
         meta["wcsinfo"] = wcsinfo
 
+    def _output_validation_context(self, validate_output: Optional[bool] = None):
+        """
+        Return a context manager that turns off asdf write validation unless it is wanted.
+
+        ``validate_output`` defaults to the class attribute of the same name.
+        """
+        if validate_output is None:
+            validate_output = self.validate_output
+        return nullcontext() if validate_output else skip_asdf_write_validation()
+
+    def _open_asdf(self, file_handle):
+        """
+        Open an input ASDF file, skipping schema validation of its tree.
+
+        A cutout reads a handful of nodes out of a file the archive produced. Validating
+        the whole tree against its schemas on every open is the largest cost of opening a
+        Roman exposure, and it says nothing about whether a cutout can be made. asdf 6
+        skips this validation by default, and asdf 4 and 5 do not. Set the class attribute
+        ``validate_on_read`` to True to validate with any version of asdf.
+
+        Parameters
+        ----------
+        file_handle : str | Path | file-like object
+            The input file, or an open binary file handle for it.
+
+        Returns
+        -------
+        af : `~asdf.AsdfFile`
+            The open ASDF file.
+        """
+        # `asdf.config_context` works on a shallow copy of the active configuration. If
+        # that configuration has not loaded asdf's extensions yet, the copy loads them
+        # itself and throws them away on exit, so the first write loads them again and a
+        # process that only reads loads them on every open. Load them on the active
+        # configuration first, so the copy shares them.
+        asdf.get_config().extensions
+        with asdf.config_context() as config:
+            config.validate_on_read = bool(self.validate_on_read)
+            return asdf.open(file_handle, **self._asdf_open_kwargs)
+
     def _cutout_file(self, file: Union[str, Path, S3Path]):
         """
         Create a cutout from a single input file.
@@ -1134,7 +1224,7 @@ class ASDFCutout(ImageCutout):
             asdf_file = nullcontext(file)
 
         with asdf_file as file_handle:
-            with asdf.open(file_handle, **self._asdf_open_kwargs) as af:
+            with self._open_asdf(file_handle) as af:
                 # Load the data from the input file
                 tree = af.tree
                 mission_tree = tree[self._mission_kwd] if self._mission_kwd in tree else None
@@ -1289,6 +1379,7 @@ class ASDFCutout(ImageCutout):
         *,
         input_files: Optional[List[Union[str, Path, S3Path]]] = None,
         coordinates: Optional[List[Union[SkyCoord, str]]] = None,
+        validate_output: Optional[bool] = None,
     ) -> List[str]:
         """
         Write the cutouts to disk or memory in ASDF format.
@@ -1298,9 +1389,10 @@ class ASDFCutout(ImageCutout):
         output_dir : str | Path
             The output directory to write the cutouts to. Defaults to the current directory.
         validate_output : bool
-            Whether to validate the output ASDF file. Defaults to True. Setting to False can
-            speed up writing for large numbers of cutouts, but should only be used if you
-            trust the output is valid.
+            Whether to validate the output ASDF files against their schemas. Defaults to the
+            class attribute ``validate_output``, which is False. A cutout is built from parts
+            of an input file that was already valid, and validating it costs more than
+            making it.
 
         Returns
         -------
@@ -1308,7 +1400,11 @@ class ASDFCutout(ImageCutout):
             A list of paths to the cutout ASDF files.
         """
         return self._write_as_format(
-            output_format=".asdf", output_dir=output_dir, input_files=input_files, coordinates=coordinates
+            output_format=".asdf",
+            output_dir=output_dir,
+            input_files=input_files,
+            coordinates=coordinates,
+            validate_output=validate_output,
         )
 
     def _write_as_format(
@@ -1317,6 +1413,7 @@ class ASDFCutout(ImageCutout):
         output_dir: Union[str, Path] = ".",
         input_files: Optional[List[Union[str, Path, S3Path]]] = None,
         coordinates: Optional[List[Union[SkyCoord, str]]] = None,
+        validate_output: Optional[bool] = None,
     ) -> List[str]:
         """
         Write the cutout to disk in the specified output format.
@@ -1327,6 +1424,9 @@ class ASDFCutout(ImageCutout):
             The output format to write the cutout to. Options are '.fits' and '.asdf'.
         output_dir : str | Path
             The output directory to write the cutouts to
+        validate_output : bool, optional
+            Whether to validate ASDF output against its schemas. Defaults to the class
+            attribute ``validate_output``.
 
         Returns
         -------
@@ -1355,7 +1455,8 @@ class ASDFCutout(ImageCutout):
                     warnings.simplefilter("ignore")
                     cutout_obj.writeto(cutout_path, overwrite=True, checksum=True)
             elif output_format == ".asdf":
-                cutout_obj.write_to(cutout_path)
+                with self._output_validation_context(validate_output):
+                    cutout_obj.write_to(cutout_path)
 
             cutout_paths.append(cutout_path.as_posix())
 
@@ -1538,7 +1639,8 @@ class ASDFCutout(ImageCutout):
                 arcname = self._make_cutout_filename(file, fmt, coord=coord)
                 yield arcname, cutout_obj
 
-        return self._write_cutouts_to_zip(output_dir=output_dir, filename=filename, build_entries=build_entries)
+        with self._output_validation_context():
+            return self._write_cutouts_to_zip(output_dir=output_dir, filename=filename, build_entries=build_entries)
 
 
 @deprecated_renamed_argument(

@@ -1036,3 +1036,52 @@ def test_asdf_cut(images, center_coord, cutout_size, tmpdir):
     # Error if output format is not supported
     with pytest.raises(InvalidInputError, match="Output format .invalid is not recognized."):
         asdf_cut(images, center_coord.ra.deg, center_coord.dec.deg, cutout_size, output_format="invalid")
+
+
+def test_asdf_cutout_skips_validation_by_default(images, center_coord, cutout_size, tmp_path):
+    """Inputs are opened, and cutouts written, without schema validation unless it is asked for."""
+    from asdf import yamlutil
+
+    def opened_with_validation(cutout_class):
+        seen = []
+        original_open = asdf.open
+
+        def recording_open(*args, **kwargs):
+            seen.append(asdf.get_config().validate_on_read)
+            return original_open(*args, **kwargs)
+
+        with patch("astrocut.asdf_cutout.asdf.open", side_effect=recording_open):
+            cutout = cutout_class(images, center_coord, cutout_size)
+        return cutout, seen
+
+    cutout, seen = opened_with_validation(ASDFCutout)
+    assert seen == [False] * len(images)
+
+    class ValidatingCutout(ASDFCutout):
+        validate_on_read = True
+
+    _, seen = opened_with_validation(ValidatingCutout)
+    assert seen == [True] * len(images)
+
+    def validated_trees(validate):
+        """The validated objects other than history entries, which asdf checks as they are added."""
+        return [c for c in validate.call_args_list if not {"description", "entry"} & set(c.args[0])]
+
+    with patch.object(yamlutil.schema, "validate", wraps=yamlutil.schema.validate) as validate:
+        cutout.write_as_asdf(tmp_path)
+        assert validated_trees(validate) == []
+        cutout.write_as_asdf(tmp_path, validate_output=True)
+        assert len(validated_trees(validate)) == len(images)
+    assert yamlutil.schema.validate is not validate  # the original is restored
+
+
+def test_asdf_cutout_loads_extensions_once(images, center_coord, cutout_size):
+    """Opening inputs without validation must not reload asdf's extensions on every file."""
+    from asdf import _entry_points
+
+    with asdf.config_context() as config:
+        config.reset_extensions()  # as in a fresh process
+        with patch.object(_entry_points, "get_extensions", wraps=_entry_points.get_extensions) as loader:
+            cutout = ASDFCutout(images, center_coord, cutout_size)
+        assert len(cutout.cutouts) == 3
+        assert loader.call_count == 1

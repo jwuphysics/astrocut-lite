@@ -5,6 +5,9 @@ Unreleased
   instead of the whole array. For a 100 pixel cutout of a Roman WFI exposure, this is 2 of the 16 chunks.
   When several coordinates fall on one file, each chunk is decompressed once. The cutout pixels are unchanged.
   ``lz4`` is now a dependency.
+- ``ASDFCutout`` no longer validates input files or cutouts against their ASDF schemas by default. The new
+  class attributes ``validate_on_read`` and ``validate_output`` turn validation back on. The ``validate_output``
+  argument of ``write_as_asdf`` was documented before but did nothing, and now works.
 - Bugfix so moving-target cutouts no longer keep full-size extra copies of each footprint while building the TPF and centering on the path. [#216]
 - Bugfix so cube cutouts release memory when dropped by breaking the ``CubeCutoutInstance`` parent reference cycle. [#214]
 
