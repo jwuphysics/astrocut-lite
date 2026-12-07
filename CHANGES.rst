@@ -15,6 +15,7 @@ Unreleased
   values and the GWCS in the cutouts are unchanged.
 - ``ASDFCutout`` copies only the pipeline steps of the input GWCS when it makes the GWCS of each cutout,
   instead of making a deep copy of the whole GWCS. The GWCS in the cutouts is unchanged.
+- ``import astrocut`` no longer imports ``scipy.interpolate``, which only moving-target cutouts use.
 - Bugfix so moving-target cutouts no longer keep full-size extra copies of each footprint while building the TPF and centering on the path. [#216]
 - Bugfix so cube cutouts release memory when dropped by breaking the ``CubeCutoutInstance`` parent reference cycle. [#214]
 

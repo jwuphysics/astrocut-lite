@@ -11,7 +11,6 @@ from astropy.io import fits
 from astropy.table import Table, vstack
 from astropy.time import Time
 from astropy.wcs import WCS
-from scipy.interpolate import splev, splprep
 
 from . import log
 from .exceptions import DataWarning, InvalidInputError
@@ -149,6 +148,10 @@ def _moving_target_focus(path, size, cutout_fles, verbose=False):
     """
     # Log messages based on verbosity
     _handle_verbose(verbose)
+
+    # Imported here rather than at module level: scipy.interpolate takes a noticeable
+    # time to import, and nothing else in astrocut needs it.
+    from scipy.interpolate import splev, splprep
 
     cutout_table_list = list()
 
