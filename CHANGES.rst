@@ -16,6 +16,9 @@ Unreleased
 - ``ASDFCutout`` copies only the pipeline steps of the input GWCS when it makes the GWCS of each cutout,
   instead of making a deep copy of the whole GWCS. The GWCS in the cutouts is unchanged.
 - ``import astrocut`` no longer imports ``scipy.interpolate``, which only moving-target cutouts use.
+- ``ASDFCutout`` reads S3 files with a 1 MB read-ahead instead of the s3fs default of 50 MiB, and fetches the
+  start and the end of each file once, together. A lite cutout of a Roman exposure on S3 now fetches about 9 MB
+  instead of about 113 MB.
 - Bugfix so moving-target cutouts no longer keep full-size extra copies of each footprint while building the TPF and centering on the path. [#216]
 - Bugfix so cube cutouts release memory when dropped by breaking the ``CubeCutoutInstance`` parent reference cycle. [#214]
 

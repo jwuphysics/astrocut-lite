@@ -1,6 +1,7 @@
 import sys
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from copy import copy, deepcopy
 from datetime import date
@@ -33,6 +34,12 @@ from .image_cutout import ImageCutout
 # How far the linear FITS WCS of a cutout may drift from the GWCS across the cutout
 # before astrocut fits a polynomial approximation instead. gwcs' own fit targets 0.25 pixels.
 LINEAR_WCS_TOLERANCE_PIXELS = 0.05
+
+
+def _is_cloud_file(file) -> bool:
+    """True if ``file`` names an object in an S3 bucket rather than a local file."""
+    return (isinstance(file, str) and file.startswith("s3://")) or isinstance(file, S3Path)
+
 
 _VALIDATION_PATCH_LOCK = threading.Lock()
 _validation_patch_state = {"depth": 0, "original": None}
@@ -71,6 +78,94 @@ def skip_asdf_write_validation():
             if _validation_patch_state["depth"] == 0:
                 yamlutil.schema.validate = _validation_patch_state["original"]
                 _validation_patch_state["original"] = None
+
+
+_CLOUD_CACHE_NAME = "astrocut-asdf"
+
+# How much of the start of a cloud-hosted ASDF file the cache fetches and keeps. A
+# Roman WFI exposure's YAML tree and first block header end ~53 kB in; a larger tree
+# costs one more request, served by the ordinary read-ahead.
+_CLOUD_FIRST_BLOCK_BYTES = 256 * 1024
+
+# How much of the end of the file the cache fetches alongside the start, for the block
+# index there. A Roman WFI exposure's index and asdf's reads around it span ~6 kB.
+_CLOUD_TAIL_BYTES = 64 * 1024
+
+
+def _cloud_cache_type() -> str:
+    """
+    Return the name of the fsspec cache that cloud-hosted ASDF files are read through.
+
+    The cache is fsspec's "bytes" read-ahead cache, except that it also keeps the two
+    ends of the file. Opening an ASDF file reads the YAML tree from the start of the
+    file, then the block index from the end, then the header of the first binary
+    block, which sits just after the tree. A single read-ahead buffer is spent on the
+    read at the end, so the start of the file was fetched a second time, a whole extra
+    block-sized request; and the read at the end waited for the read at the start.
+
+    Instead, the first read fetches the first `_CLOUD_FIRST_BLOCK_BYTES` (or the
+    read-ahead size, if that is smaller) and, at the same time, the last
+    `_CLOUD_TAIL_BYTES`, and keeps both. Every read that does not lie entirely inside
+    one of them behaves exactly as it would with the "bytes" cache.
+
+    The cache class is registered with fsspec on first use, so that importing
+    astrocut does not import fsspec.
+    """
+    from fsspec import caching
+
+    if _CLOUD_CACHE_NAME in caching.caches:
+        return _CLOUD_CACHE_NAME
+
+    class FirstBlockBytesCache(caching.BytesCache):
+        name = _CLOUD_CACHE_NAME
+
+        def __init__(self, blocksize, fetcher, size, **kwargs):
+            super().__init__(blocksize, fetcher, size, **kwargs)
+            self._first_block = None
+            self._first_block_size = min(blocksize or _CLOUD_FIRST_BLOCK_BYTES, _CLOUD_FIRST_BLOCK_BYTES, size)
+            self._tail = None
+            self._tail_start = max(self._first_block_size, size - _CLOUD_TAIL_BYTES)
+
+        def _load_ends(self):
+            if self._tail_start >= self.size:  # a small file: the first block is all of it
+                self._first_block = self.fetcher(0, self._first_block_size)
+                return
+            # Fetch the end of the file while fetching the start, rather than after it.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                tail = pool.submit(self.fetcher, self._tail_start, self.size)
+                self._first_block = self.fetcher(0, self._first_block_size)
+                try:
+                    self._tail = tail.result()
+                except Exception:  # noqa: BLE001 - reads at the end will simply be fetched
+                    self._tail = None
+
+        def _fetch(self, start, end):
+            start = 0 if start is None else start
+            end = self.size if end is None else min(end, self.size)
+            if start >= end:
+                return b""
+            if self._first_block is None:
+                self._load_ends()
+            cached = self.astrocut_cached_range(start, end)
+            if cached is not None:
+                return cached
+            return super()._fetch(start, end)
+
+        def astrocut_cached_range(self, start, end):
+            """Bytes ``[start, end)`` if the kept ends of the file already hold them, else None."""
+            if start < 0 or start >= end:
+                return None
+            if self._first_block is not None and end <= len(self._first_block):
+                return self._first_block[start:end]
+            if self._tail is not None and start >= self._tail_start and end <= self._tail_start + len(self._tail):
+                return self._tail[start - self._tail_start : end - self._tail_start]
+            return None
+
+    try:
+        caching.register_cache(FirstBlockBytesCache)
+    except ValueError:  # registered by another thread in the meantime
+        pass
+    return _CLOUD_CACHE_NAME
 
 
 class ASDFCutout(ImageCutout):
@@ -830,7 +925,20 @@ class ASDFCutout(ImageCutout):
             if self._token is not None:
                 fsspec_kwargs["token"] = self._token
 
-        return fsspec.open(input_file, mode="rb", **fsspec_kwargs)
+        # Shrink fsspec's read-ahead from 5 MB to 1 MB. Reading a cutout means many small
+        # reads: the ASDF tree and block index, then the chunk headers of a compressed
+        # block. Against 5 MB blocks each of those drags in megabytes that are thrown away.
+        # The cache also keeps both ends of the file (see `_cloud_cache_type`).
+        try:
+            return fsspec.open(
+                input_file,
+                mode="rb",
+                default_cache_type=_cloud_cache_type(),
+                default_block_size=1 << 20,
+                **fsspec_kwargs,
+            )
+        except TypeError:  # a backend that does not accept these options
+            return fsspec.open(input_file, mode="rb", **fsspec_kwargs)
 
     def _convert_gwcs_to_fits_wcs(self, gwcsobj: gwcs.wcs.WCS) -> WCS:
         """
@@ -1317,7 +1425,7 @@ class ASDFCutout(ImageCutout):
         input_file = str(file)
         cloud_file = None
         # If file comes from AWS cloud bucket, open it with fsspec and pass the file handle to ASDF.
-        if (isinstance(file, str) and file.startswith("s3://")) or isinstance(file, S3Path):
+        if _is_cloud_file(file):
             cloud_file = self._get_cloud_file(file)
 
         if cloud_file is not None:

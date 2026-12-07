@@ -1199,3 +1199,77 @@ def test_slice_gwcs_leaves_the_input_gwcs_alone(fake_data):
         assert serialized(light) == serialized(deep)
         np.testing.assert_array_equal(light(10, 20), deep(10, 20))
     assert serialized(gwcsobj) == before
+
+
+def test_cloud_cache_keeps_both_ends():
+    """The cloud cache serves the ASDF open pattern from one fetch of each end, and returns true bytes."""
+    from fsspec import caching
+
+    from astrocut.asdf_cutout import _CLOUD_TAIL_BYTES, _cloud_cache_type
+
+    blocksize = 1024
+    size = 3 * _CLOUD_TAIL_BYTES
+    content = np.random.default_rng(0).integers(0, 256, size, dtype=np.uint8).tobytes()
+    fetches = []
+
+    def fetcher(start, end):
+        fetches.append((start, end))
+        return content[start:end]
+
+    cache = caching.caches[_cloud_cache_type()](blocksize, fetcher, size)
+    # asdf's pattern: the tree from the start, the block index from the end (re-read in
+    # pieces), then the first block header just after the tree.
+    for start, end in [(0, 300), (300, 700), (size - 200, size), (size - 50, size - 10), (710, 760)]:
+        assert cache._fetch(start, end) == content[start:end]
+    assert sorted(fetches) == [(0, blocksize), (size - _CLOUD_TAIL_BYTES, size)]
+    assert cache.astrocut_cached_range(size - 100, size - 92) == content[size - 100 : size - 92]
+    assert cache.astrocut_cached_range(blocksize + 10, blocksize + 18) is None  # in neither end
+
+    # Any other read still returns exactly the requested bytes.
+    rng = np.random.default_rng(1)
+    for _ in range(300):
+        start = int(rng.integers(0, size))
+        end = int(rng.integers(start, min(size, start + 3 * blocksize) + 1))
+        assert cache._fetch(start, end) == content[start:end]
+    assert cache._fetch(None, None) == content
+
+
+def test_cloud_cache_small_file():
+    """A file smaller than the kept start is fetched once, whole."""
+    from fsspec import caching
+
+    from astrocut.asdf_cutout import _cloud_cache_type
+
+    content = bytes(range(200))
+    fetches = []
+
+    def fetcher(start, end):
+        fetches.append((start, end))
+        return content[start:end]
+
+    cache = caching.caches[_cloud_cache_type()](1 << 20, fetcher, len(content))
+    assert cache._fetch(0, 50) == content[:50]
+    assert cache._fetch(150, 200) == content[150:]
+    assert fetches == [(0, 200)]
+
+
+def test_cloud_cache_first_block_is_bounded():
+    """With a large read-ahead the cache keeps only the start of the file, and a larger tree costs one more fetch."""
+    from fsspec import caching
+
+    from astrocut.asdf_cutout import _CLOUD_FIRST_BLOCK_BYTES, _cloud_cache_type
+
+    content = np.random.default_rng(2).integers(0, 256, 4 * _CLOUD_FIRST_BLOCK_BYTES, dtype=np.uint8).tobytes()
+    fetches = []
+
+    def fetcher(start, end):
+        fetches.append((start, end))
+        return content[start:end]
+
+    cache = caching.caches[_cloud_cache_type()](4 * _CLOUD_FIRST_BLOCK_BYTES, fetcher, len(content))
+    assert cache._fetch(0, 1000) == content[:1000]
+    assert (0, _CLOUD_FIRST_BLOCK_BYTES) in fetches
+    assert len(fetches) == 2  # the start and, alongside it, the end
+    straddle = (_CLOUD_FIRST_BLOCK_BYTES - 100, _CLOUD_FIRST_BLOCK_BYTES + 100)
+    assert cache._fetch(*straddle) == content[slice(*straddle)]
+    assert len(fetches) == 3
