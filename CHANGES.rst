@@ -13,6 +13,8 @@ Unreleased
   GWCS to within 0.05 pixel over the cutout. A larger cutout gets a SIP fit over the cutout and a margin around
   it. When the cutout size is an angle, it is converted to pixels with the pixel scale at the cutout. The pixel
   values and the GWCS in the cutouts are unchanged.
+- ``ASDFCutout`` copies only the pipeline steps of the input GWCS when it makes the GWCS of each cutout,
+  instead of making a deep copy of the whole GWCS. The GWCS in the cutouts is unchanged.
 - Bugfix so moving-target cutouts no longer keep full-size extra copies of each footprint while building the TPF and centering on the path. [#216]
 - Bugfix so cube cutouts release memory when dropped by breaking the ``CubeCutoutInstance`` parent reference cycle. [#214]
 

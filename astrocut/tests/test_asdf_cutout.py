@@ -1175,3 +1175,27 @@ def test_fits_wcs_for_cutouts_batches_gwcs_evaluations():
     assert inverse.call_count == 1
     for center, (r, d) in zip(centers, zip(ra, dec)):
         np.testing.assert_allclose(center, get_center_pixel(simple, r, d))
+
+
+def test_slice_gwcs_leaves_the_input_gwcs_alone(fake_data):
+    """Slicing for several cutouts gives the same GWCS as slicing a deep copy, and never changes the input."""
+    import copy as copy_module
+
+    from astrocut import asdf_cutout
+
+    def serialized(gwcsobj):
+        buffer = io.BytesIO()
+        asdf.AsdfFile({"wcs": gwcsobj}).write_to(buffer)
+        return buffer.getvalue()
+
+    data, gwcsobj = fake_data
+    before = serialized(gwcsobj)
+    cutout = ASDFCutout.__new__(ASDFCutout)
+    for position in [(500, 500), (10, 980), (-20, 300)]:
+        data_cutout = Cutout2D(np.asarray(data), position, (51, 51), mode="partial")
+        light = cutout._slice_gwcs(data_cutout, gwcsobj)
+        with patch.object(asdf_cutout, "_copy_gwcs_for_slicing", copy_module.deepcopy):
+            deep = cutout._slice_gwcs(data_cutout, gwcsobj)
+        assert serialized(light) == serialized(deep)
+        np.testing.assert_array_equal(light(10, 20), deep(10, 20))
+    assert serialized(gwcsobj) == before

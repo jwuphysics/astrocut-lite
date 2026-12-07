@@ -2,7 +2,7 @@ import sys
 import threading
 import warnings
 from contextlib import contextmanager, nullcontext
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import date
 from pathlib import Path
 from time import monotonic
@@ -1192,8 +1192,8 @@ class ASDFCutout(ImageCutout):
         gwcs.wcs.WCS
             The sliced GWCS object.
         """
-        # Create copy of original gwcs object
-        tmp = deepcopy(gwcs)
+        # Copy the original gwcs object, so that slicing it does not change the input's GWCS
+        tmp = _copy_gwcs_for_slicing(gwcs)
 
         # Get the cutout array bounds and create a new shift transform to the cutout
         # Add the new transform to the gwcs
@@ -1860,6 +1860,29 @@ def asdf_cut(
         raise InvalidInputError(
             f'Output format {output_format} is not recognized. Valid options are ".asdf" and ".fits".'
         )
+
+
+def _copy_gwcs_for_slicing(gwcsobj: gwcs.wcs.WCS) -> gwcs.wcs.WCS:
+    """
+    Return a copy of ``gwcsobj`` that `ASDFCutout._slice_gwcs` can change freely.
+
+    Slicing inserts a shift after the detector frame and sets a bounding box. gwcs makes
+    both changes to the steps of the WCS pipeline in place, and replaces the models in
+    those steps rather than changing them. A copy of the WCS object with its own copies
+    of the steps is therefore enough. It shares the models and frames with the original,
+    and costs microseconds, where a deep copy of a Roman GWCS costs about 15 ms per cutout.
+    A GWCS whose internals look different gets a deep copy.
+    """
+    pipeline = getattr(gwcsobj, "_pipeline", None)
+    if isinstance(pipeline, list):
+        try:
+            tmp = copy(gwcsobj)
+            tmp._pipeline = [copy(step) for step in pipeline]
+            tmp._approx_inverse = None  # bound to the original; gwcs recomputes it when needed
+            return tmp
+        except Exception:  # noqa: BLE001 - fall back to the safe copy
+            pass
+    return deepcopy(gwcsobj)
 
 
 def _detector_limits(gwcsobj: gwcs.wcs.WCS) -> Optional[Tuple[Tuple[float, float], ...]]:
