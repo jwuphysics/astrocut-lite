@@ -1,172 +1,149 @@
-Cutout tools for astronomical images
-------------------------------------
+astrocut-lite
+=============
 
-.. image:: http://img.shields.io/badge/powered%20by-AstroPy-orange.svg
-    :target: http://www.astropy.org
-    :alt: Powered by Astropy Badge
-    
-.. image:: https://badge.fury.io/py/astrocut.svg
-    :target: https://badge.fury.io/py/astrocut
-    :alt: PyPi Status
-    
-.. image:: https://readthedocs.org/projects/astrocut/badge/?version=latest
-    :target: https://astrocut.readthedocs.io/en/latest/?badge=latest
-    :alt: Documentation Status
+astrocut-lite is a fork of `astrocut <https://github.com/spacetelescope/astrocut>`_, the cutout package
+written for the MAST archive at STScI. It makes cutouts of Nancy Grace Roman Space Telescope images in ASDF
+files faster. The biggest gains are for files on Amazon S3 or on the MAST download service.
 
-Astrocut provides tools for making cutouts from sets of astronomical images with shared footprints. It is under active development.
+astrocut-lite starts from astrocut 1.5.1 and keeps its API. Nearly all of the changes are in ``ASDFCutout``
+and ``asdf_cut``. FITS, TESS and other cutouts work the same as in astrocut, so the
+`astrocut documentation <https://astrocut.readthedocs.io>`_ applies here too.
 
-Three main areas of functionality are included:
-
-- Solving the specific problem of creating image cutouts from sectors of Transiting Exoplanet Survey Satellite (TESS) full-frame images.
-- General fits file cutouts including from single images and sets of images with the shared WCS/pixel scale.
-- Cutout post-processing functionality, including centering cutouts along a path (for moving targets) and combining cutouts.
-
-Documentation is at https://astrocut.readthedocs.io.
-
-Project Status
---------------
-.. image:: https://github.com/spacetelescope/astrocut/workflows/CI/badge.svg?branch=master
-    :target: https://github.com/spacetelescope/astrocut/actions
-    :alt: Github actions CI status
-    
-.. image:: https://codecov.io/gh/spacetelescope/astrocut/branch/master/graph/badge.svg
-  :target: https://codecov.io/gh/spacetelescope/astrocut
-  :alt: Codecov coverage status
-
-
-Developer Documentation
------------------------
 
 Installation
-============
-
-.. code-block:: bash
-
-    $ git clone https://github.com/spacetelescope/astrocut.git
-    $ cd astrocut
-    $ pip install .
-    
-For active development install in develop mode
-
-.. code-block:: bash
-
-    $ pip install -e .
-
-Linting
-=======
-Astrocut uses `ruff <https://github.com/astral-sh/ruff>`_ for linting.
-
-To run ruff, install it with ``pip install ruff`` and then run the following commands from the root of the repository:
-
-.. code-block:: bash
-
-    $ ruff check .
-    $ ruff format --check .
-
-To automatically fix linting issues, run:
-
-.. code-block:: bash
-
-    $ ruff check . --fix
-    $ ruff format .
-
-Be careful with the above commands, as they will make changes to your code. You should review the changes before committing them.
-
-Testing
-=======
-Testing is now run with `tox <https://tox.readthedocs.io>`_ (``pip install tox``).
-Tests can be found in ``astrocut/tests/``.
-
-.. code-block:: bash
-
-    $ tox -e test
-
-Tests can also be run directly with pytest:
-
-.. code-block:: bash
-
-    $ pip install -e .[test]
-    $ pytest
-    
-Documentation
-=============
-Documentation files are found in ``docs/``.
-
-We now build the documentation with `tox <https://tox.readthedocs.io>`_ (``pip install tox``):
-
-.. code-block:: bash
-
-    $ tox -e build_docs
-
-You can also build the documentation with Sphinx directly using:
-
-.. code-block:: bash
-                
-    $ pip install -e .[docs]
-    $ cd docs
-    $ make html
-    
-The built docs will be in ``docs/_build/html/``, to view them go to ``file:///path/to/astrocut/repo/docs/_build/html/index.html`` in the browser of your choice.
-    
-
-Release Protocol
-================
-
-GitHub Action Releases
-^^^^^^^^^^^^^^^^^^^^^^
-
-The `pypi-package.yml <.github/workflows/pypi-package.yml>`_ GitHub workflow creates a PyPI release. The job in this workflow is triggered when a tag is pushed or a GH release (+tag) is created, and uses `OpenAstronomy`'s `GitHub action workflow <https://github.com/OpenAstronomy/github-actions-workflows>`_
-for publishing pure Python packages (`see here <https://github-actions-workflows.openastronomy.org/en/stable/publish_pure_python.html>`_ for documentation).
-
-Manual Releases
-^^^^^^^^^^^^^^^
-
-For making releases manually, follow the `Astropy template release instructions <https://docs.astropy.org/en/latest/development/astropy-package-template.html>`_. 
-
-*Requirements:*
-
-- build (``pip install build``)
-- twine (``pip install twine``)
-
-*Notes:* 
-
-- Astrocut uses setuptools_scm to manage version numbers.
-- Astrocut does have a pyproject.toml file
-- If the given twine command doesn't work you likely need ``python -m twine upload dist/*``
-- You shouldn't have to trigger a readthedocs build manually, it should run on its own in ~20 min.
-
-
-Contributing
 ------------
 
-We love contributions! Astrocut is open source,
-built on open source, and we'd love to have you hang out in our community.
+.. code-block:: bash
 
-**Imposter syndrome disclaimer**: We want your help. No, really.
+    pip install "astrocut[all] @ git+https://github.com/jwuphysics/astrocut-lite.git"
 
-There may be a little voice inside your head that is telling you that you're not
-ready to be an open source contributor; that your skills aren't nearly good
-enough to contribute. What could you possibly offer a project like this one?
+The package is still imported as ``astrocut``, so install it in place of astrocut, not next to it. The
+``[all]`` extra adds ``stdatamodels``, which astrocut uses to embed the GWCS in FITS cutouts.
 
-We assure you - the little voice in your head is wrong. If you can write code at
-all, you can contribute code to open source. Contributing to open source
-projects is a fantastic way to advance one's coding skills. Writing perfect code
-isn't the measure of a good developer (that would disqualify all of us!); it's
-trying to create something, making mistakes, and learning from those
-mistakes. That's how we all improve, and we are happy to help others learn.
+For a script that you run with ``uv run``, list it at the top of the script:
 
-Being an open source contributor doesn't just mean writing code, either. You can
-help out by writing documentation, tests, or even giving feedback about the
-project (and yes - that includes giving feedback about the contribution
-process). Some of these contributions may be the most valuable to the project as
-a whole, because you're coming to the project with fresh eyes, so you can see
-the errors and assumptions that seasoned contributors have glossed over.
+.. code-block:: python
 
-Note: This disclaimer was originally written by
-`Adrienne Lowe <https://github.com/adriennefriend>`_ for a
-`PyCon talk <https://www.youtube.com/watch?v=6Uj746j9Heo>`_, and was adapted by
-Astrocut based on its use in the README file for the
-`MetPy project <https://github.com/Unidata/MetPy>`_.
+    # /// script
+    # requires-python = ">=3.11"
+    # dependencies = [
+    #     "astrocut[all] @ git+https://github.com/jwuphysics/astrocut-lite.git",
+    # ]
+    # ///
+
+
+Examples
+--------
+
+A cutout from a simulated Roman exposure in the public MAST bucket on S3:
+
+.. code-block:: python
+
+    from astrocut import ASDFCutout
+
+    url = "s3://stpubdata/roman/nexus/soc_simulations/r00340/l2/r0034001001001001001_0001_wfi01_f062_cal.asdf"
+    cutout = ASDFCutout(url, "267.5547 -29.8498", cutout_size=100)
+    cutout.write_as_fits()
+
+A cutout from a file on the MAST download service. Pass your MAST token in ``storage_options``:
+
+.. code-block:: python
+
+    url = "https://mast.stsci.edu/search/roman/api/v0.1/retrieve_product?product_name=<file>_coadd.asdf"
+    cutout = ASDFCutout(
+        url,
+        "<ra> <dec>",
+        cutout_size=251,
+        storage_options={"headers": {"Authorization": f"token {mast_token}"}},
+    )
+
+As in astrocut, you can pass a list of files and a list of coordinates.
+
+
+What is different from astrocut
+-------------------------------
+
+Faster cutouts
+^^^^^^^^^^^^^^
+
+- ``ASDFCutout`` decompresses only the parts of a Roman science array that hold the cutout. The 4088 by 4088
+  science array of a Roman WFI exposure is stored as 16 lz4-compressed chunks, and a 100 pixel cutout needs 2
+  of them. When several coordinates fall on one file, each chunk is decompressed once.
+- ``ASDFCutout`` does not check input files or cutouts against their ASDF schemas. The check on writing took
+  most of the time to write a cutout. With asdf 4 and 5, the check on reading took more than half the time to
+  open a Roman file.
+- The FITS WCS of each cutout is built from the GWCS at that cutout, instead of fitted over the whole detector.
+  See below for how this changes the FITS headers.
+- The GWCS of each cutout is made from a light copy of the input GWCS. astrocut makes a deep copy, which takes
+  about 16 ms for every cutout.
+
+These times are for lite 100 pixel cutouts of Roman L2 exposures on local disk, each written as ASDF and as
+FITS, on an Apple M3 laptop:
+
+=========================================================  ==============  =============
+Cutouts                                                    astrocut 1.5.1  astrocut-lite
+=========================================================  ==============  =============
+Three cutouts, one from each of three exposures            0.72 s          0.21 s
+Twenty cutouts from one exposure                           2.4 s           0.73 s
+=========================================================  ==============  =============
+
+Files on S3 and on MAST
+^^^^^^^^^^^^^^^^^^^^^^^
+
+- Remote files are read with a 1 MB read-ahead, instead of the s3fs default of 50 MiB. The start and the end of
+  each file are fetched once, together. A lite cutout of a 205 MB Roman exposure on S3 fetches about 9 MB.
+  With astrocut, the same cutout fetches more than half of the file.
+- A lite cutout of two or more remote files reads up to eight of the files at the same time.
+- ``ASDFCutout`` and ``asdf_cut`` accept ``http://`` and ``https://`` URLs of servers that support ranged
+  requests, such as the MAST download service. The new ``storage_options`` argument passes options to fsspec,
+  e.g. an authorization header. These options are never written into a cutout. When a URL is written to
+  ``ORIG_FLE`` or ``orig_file``, the values of query parameters that look like credentials are removed.
+- Requests that get HTTP 429 or 502 to 504 are retried. If a read of the cutout rows keeps failing, the file is
+  skipped with a warning rather than read in full.
+
+From a home internet connection, three lite cutouts from three Roman exposures on S3 take about 2.4 s. One
+request over four exposures on S3 takes about 2.2 s.
+
+Smaller changes
+^^^^^^^^^^^^^^^
+
+- An open file handle passed as ``input_files`` is treated as one input file. astrocut reads it line by line
+  and fails.
+- ``import astrocut`` no longer imports ``scipy.interpolate``, which only moving target cutouts use.
+- ``lz4`` is a dependency, because Roman files are lz4 compressed.
+
+
+Things to know
+--------------
+
+- Schema validation is off by default. To turn it back on, set ``ASDFCutout.validate_on_read = True`` and
+  ``ASDFCutout.validate_output = True``, or pass ``validate_output=True`` to ``write_as_asdf``. While a cutout
+  is written without validation, an asdf write in another thread of the same process also skips validation.
+- The FITS WCS keywords are not the same as in astrocut. Cutouts up to about 250 pixels on a side get a TAN WCS
+  with a CD matrix and no SIP terms. This WCS agrees with the GWCS to within 0.05 pixel over the cutout. Larger
+  cutouts get SIP polynomials fitted over the cutout. On the Roman exposures we tested, the FITS WCS agrees
+  with the GWCS to within 1.3 mas, and a Roman pixel is 110 mas.
+- The cutout pixels, and the GWCS in ASDF cutouts, are the same as in astrocut.
+- When the cutout size is an angle, it is converted to pixels with the pixel scale at the cutout. Near a
+  detector edge, such a cutout can be a pixel or two larger or smaller than in astrocut.
+
+
+Development
+-----------
+
+.. code-block:: bash
+
+    git clone https://github.com/jwuphysics/astrocut-lite.git
+    cd astrocut-lite
+    pip install -e ".[test,all]"
+    pytest astrocut/tests
+
+astrocut-lite uses `ruff <https://github.com/astral-sh/ruff>`_ to check style:
+
+.. code-block:: bash
+
+    ruff check .
+    ruff format --check .
 
 
 License
@@ -177,4 +154,3 @@ the terms of the BSD 3-Clause license. This package is based upon
 the `Astropy package template <https://github.com/astropy/package-template>`_
 which is licensed under the BSD 3-clause license. See the licenses folder for
 more information.
-
